@@ -25,7 +25,8 @@ tsundoku/
 ├── rust-toolchain.toml        # Фиксация nightly Rust, компонентов и target x86_64-unknown-none
 ├── README.md
 ├── docs/
-│   ├── ARCHITECTURE.md        # Полная спецификация ядра, ABI, MMU-move, Patchbay и Roadmap
+│   ├── ARCHITECTURE.md        # Полная спецификация ядра, ABI, MMU-move, Patchbay и стек
+│   ├── ROADMAP.md             # Подробная дорожная карта (M0 → M8 до первого GUI + M9–M11)
 │   ├── TECH_STACK.md          # Выбор технологического стека и обоснование альтернатив
 │   └── DEV_SETUP.md           # Настройка окружения, тулчейн и проверка QEMU
 ├── crates/
@@ -39,23 +40,29 @@ tsundoku/
 
 ## Документация
 
+- [Дорожная карта до первого GUI (`docs/ROADMAP.md`)](docs/ROADMAP.md) — подробная декомпозиция этапов M0 → M8 (`Hon`, `Shiori`, `Shisho`, `BunkoFS`, `Yomi`, `Fude`, `Byobu`, `Kami`, `Sumi`) и горизонт M9–M11.
 - [Архитектура системы (`docs/ARCHITECTURE.md`)](docs/ARCHITECTURE.md) — границы Ring 0, `sys_sync`, структура 64-байтного `MsgSlot`, протокол Zero-Copy Page Transfer, capability-изоляция, горячая замена узлов, `FOREIGN_ABI` и графический стек.
 - [Технологический стек (`docs/TECH_STACK.md`)](docs/TECH_STACK.md) — выбор Rust (`nightly`, `#![no_std]`), Limine, `x86_64`, `xtask` и QEMU/OVMF.
 - [Настройка окружения (`docs/DEV_SETUP.md`)](docs/DEV_SETUP.md) — установка Rust, QEMU/OVMF и проверка сборки.
 
 ---
 
-## Roadmap (M0 → M6)
+## Roadmap (M0 → M8 + M9–M11)
 
-| Этап | Цель | Критерий готовности (Definition of Done) |
+Подробные технические чек-листы, форматы и критерии приёмки см. в [docs/ROADMAP.md](docs/ROADMAP.md).
+
+| Этап | Цель | Ключевые компоненты и критерий готовности |
 | :--- | :--- | :--- |
-| **M0** | Инженерный фундамент | Git, документация, Cargo workspace, `tsundoku-abi` с unit-тестами, сборка ELF64-заглушки ядра под Limine. |
-| **M1** | «QEMU-оракул» и ранний Ring 0 | Загрузка в QEMU/OVMF через Limine, COM1 serial-логи, GDT/IDT, PMM/VMM, HHDM, `isa-debug-exit` в `cargo xtask test`. |
-| **M2** | Кольцевые буферы и `sys_sync` | Переход в Ring 3, планировщик, `SYSCALL`/`SYSRET`, `ControlPage`, `PortRing`, 3-узловой прототип (`kbd-ps2` → `router` → `fb-console`). |
-| **M3** | MMU Move-семантика (Zero-Copy) | Таблица владения фреймами в PMM, `PageTransferDesc`, пакетный unmap/remap, PCID/ASID, тест на `#PF` при обращении к переданной странице. |
-| **M4** | Patchbay Coordinator и Hot-Swap | Графовый супервизор, 5-фазная горячая замена узла без перезапуска потребителей, Wiretap/Tee-инспектор и детерминированный replay. |
-| **M5** | `FOREIGN_ABI` и Linux ELF | Перехват чужого `syscall`, userspace-узел `LinuxPersonality`, базовые POSIX-вызовы, CoW `fork`, `epoll`, `futex`, запуск `busybox`/`sh`. |
-| **M6** | Графика и Wine | QEMU VirtIO-GPU (+ Venus/Vulkan), нативный композитор на Zero-Copy страницах, Wayland-мост и портирование Wine поверх `LinuxPersonality`. |
+| **M0** | Инженерный фундамент *(✅)* | Git, документация, Cargo workspace, `tsundoku-abi` (`Shiori`) с unit-тестами, сборка ELF64-заглушки `Hon` под Limine. |
+| **M1** | «QEMU-оракул» и 64-битный Ring 0 | Загрузка UEFI/Limine в QEMU, COM1-логи, GDT/IDT/TSS, APIC, PMM (`FrameMeta`), VMM (4-level paging + HHDM), `isa-debug-exit`. |
+| **M2** | Кольца `Shiori` и Ring 3 прототип | `SYSCALL`/`SYSRET`, планировщик, `ControlPage`, `PortRing`, `sys_sync`, 3-узловой контур (`kbd-ps2` → `router-demo` → `fb-console`). |
+| **M3** | Move-семантика в MMU (Zero-Copy) | `PAGE_TRANSFER`, batching, `PCID`/`INVPCID`, тест передачи страниц и fail-fast `#PF` при доступе к отданной странице. |
+| **M4** | Библиотекарь `Shisho` и `Kagami` | Графовый супервизор `Shisho`, конфиги `*.satsu.toml`, 5-фазный hot-swap без падения клиентов, Wiretap/replay-инспектор `Kagami`. |
+| **M5** | Диски и 64-битная ФС `BunkoFS` | PCI, `blk-virtio` / `blk-ram`, 64-битная ФС `BunkoFS` (4 КБ блоки, экстенты, capability-поддеревья, поток `FsDelta`), `mkfs-bunko`. |
+| **M6** | Графовый шелл `Yomi` | Bash-эргономика (история, `Tab`, переменные, скрипты `*.yomi`, перенаправления, утилиты) + нативные команды графа (`wire`, `tap`, `swap`). |
+| **M7** | Редактор конфигов `Fude` | Консольный `nano`-подобный TUI-редактор (`Ctrl+O`/`X`/`W`/`K`/`U`), UTF-8, подсветка `.satsu.toml` и `.yomi` поверх `BunkoFS`. |
+| **M8** | **Первый GUI (`Byobu` + `Sumi`)** | Мышь, `display-fb` / `virtio-gpu-2d`, композитор `Byobu` на Zero-Copy листах `Kami`, терминал `Sumi` и визуальный оверлей Patchbay. |
+| **M9–M11** | Сеть, Linux ELF и 3D/Wine | `nic-virtio` + `smoltcp` (M9); `FOREIGN_ABI` + `LinuxPersonality` (M10); `VirtIO-GPU` Venus/Vulkan, Wayland-мост и Wine (M11). |
 
 ---
 

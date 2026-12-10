@@ -275,12 +275,17 @@ flowchart LR
 
 ---
 
-## 9. Поэтапный Roadmap (M0–M6)
+## 9. Поэтапный Roadmap (M0–M11)
 
-- **M0 (текущий этап)**: локальный Git, спецификация архитектуры/стека, установка Rust + проверка QEMU, Cargo Workspace, `tsundoku-abi` (с unit-тестами), `tsundoku-node`, минимальное ELF64 Limine-ядро `tsundoku-kernel` и `xtask`.
-- **M1 (Ранний Ring 0 и QEMU-оракул)**: COM1 serial logger, GDT/IDT/TSS, парсинг Limine memory map, PMM (bitmap/buddy + таблица `FrameMeta`), VMM (4-level paging + HHDM), `xtask qemu-test` с `isa-debug-exit`.
-- **M2 (Ring 3 и 3-узловой прототип)**: `SYSCALL`/`SYSRET`, планировщик, `ControlPage`, `PortRing`, `sys_sync`, загрузка `kbd-ps2` + `router` + `fb-console` как Limine-модулей, ввод с клавиатуры и вывод в framebuffer.
-- **M3 (Zero-Copy Move Engine)**: реализация `PAGE_TRANSFER`, batching в `sys_sync`, `PCID` + оптимизация TLB shootdowns, интеграционный тест на `#PF` при попытке чтения отданной страницы.
-- **M4 (Patchbay Coordinator и Hot-Swap)**: userspace-супервизор графа, capability-проверки, 5-фазный hot-swap падающего драйвера без перезапуска потребителей, узел-инспектор Wiretap и replay.
-- **M5 (`FOREIGN_ABI` и Linux ELF)**: флаг потока `FOREIGN_ABI`, перехват `syscall`, `LinuxPersonality` (открытие/чтение/запись, `mmap`, CoW `fork`, `epoll`, `futex`), запуск статического/динамического `busybox` и тестового набора (LTP subset).
-- **M6 (Графика и Wine)**: `VirtIO-GPU` (сначала 2D scanout, затем Venus/Vulkan), нативный композитор на Zero-Copy страницах, Wayland-узел, портирование Wine поверх `LinuxPersonality` и адаптация DRM/KMS shim под реальное железо.
+Детальная дорожная карта 64-битной разработки от ядра **Hon** до первого графического рабочего стола **Byobu / Sumi** с файловой системой **BunkoFS**, шеллом **Yomi** и редактором **Fude** вынесена в отдельный документ [`ROADMAP.md`](ROADMAP.md). Краткая сводка этапов:
+
+- **M0 (выполнен)**: локальный Git, спецификация архитектуры/стека, установка Rust + QEMU/OVMF, Cargo Workspace, `tsundoku-abi` (`Shiori`), `tsundoku-node`, минимальное ELF64 Limine-ядро `tsundoku-kernel` (`Hon`) и `xtask`.
+- **M1 (Ранний 64-битный Ring 0 и QEMU-оракул)**: COM1 serial logger, GDT/IDT/TSS, APIC, PMM (`FrameMeta`), VMM (4-level paging + HHDM), heap, `cargo xtask test` с `isa-debug-exit`.
+- **M2 (Ring 3 и 3-узловой прототип)**: `SYSCALL`/`SYSRET`, планировщик, `ControlPage`, `PortRing`, `sys_sync`, загрузка `kbd-ps2` + `router-demo` + `fb-console`.
+- **M3 (Zero-Copy Move Engine)**: `PAGE_TRANSFER`, batching в `sys_sync`, `PCID`/`INVPCID`, тест на `#PF` при попытке чтения отданной страницы.
+- **M4 (Библиотекарь `Shisho` и `Kagami`)**: userspace-супервизор графа, конфиги `Satsu`, 5-фазный hot-swap без перезапуска потребителей, Wiretap/replay-узел `Kagami`.
+- **M5 (Хранение и 64-битная ФС `BunkoFS`)**: PCI, `blk-virtio`/`blk-ram`, базовая ФС `BunkoFS` с 64-битными экстентами, capability-поддеревьями и потоком `FsDelta`.
+- **M6 (Графовый шелл `Yomi`)**: `bash`-эргономика, скрипты `*.yomi`, файловые утилиты и нативные команды Patchbay (`nodes`, `graph`, `wire`, `tap`, `swap`).
+- **M7 (Редактор конфигов `Fude`)**: `nano`-подобный TUI-редактор поверх `BunkoFS` и `KeyEvent` с подсветкой `.satsu.toml` и `.yomi`.
+- **M8 (Первый GUI: `Byobu`, `Kami` и `Sumi`)**: мышь, `display-fb`/`virtio-gpu-2d`, оконный композитор `Byobu` на Zero-Copy поверхностях `Kami`, терминал `Sumi` и визуальный Patchbay-оверлей.
+- **M9–M11 (Сеть, Linux ELF и 3D/Wine)**: `nic-virtio` + `smoltcp` (M9); `FOREIGN_ABI` + `LinuxPersonality` с CoW `fork`/`epoll`/`futex` (M10); `VirtIO-GPU` Venus/Vulkan, Wayland-мост и портирование Wine (M11).
