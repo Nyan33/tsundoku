@@ -1,0 +1,32 @@
+# Build & toolchain artifacts
+/target/
+/build/
+**/*.rs.bk
+
+# OS images & binaries
+**/*.iso
+**/*.img
+**/*.bin
+**/*.fd
+**/*.efi
+**/*.elf
+
+# Logs & QEMU runtime captures
+**/*.log
+serial*.txt
+qemu*.pid
+
+# Local installers & temp
+*.exe
+*.msi
+*.tar.gz
+*.zip
+tmp/
+.scratch/
+
+# OS & editor clutter
+.DS_Store
+Thumbs.db
+Desktop.ini
+.vscode/*.log
+.idea/
