@@ -1,0 +1,14 @@
+[package]
+name = "tsundoku-kernel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Tsundoku OS Ring 0 Ownership-Dataflow microkernel"
+
+[dependencies]
+bitflags.workspace = true
+limine.workspace = true
+spin.workspace = true
+tsundoku-abi.workspace = true
+x86_64.workspace = true

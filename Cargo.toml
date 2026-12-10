@@ -1,0 +1,26 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/tsundoku-abi",
+    "crates/tsundoku-node",
+    "crates/tsundoku-kernel",
+    "xtask",
+]
+default-members = [
+    "crates/tsundoku-abi",
+    "crates/tsundoku-node",
+    "xtask",
+]
+
+[workspace.package]
+edition = "2024"
+license = "MIT OR Apache-2.0"
+authors = ["Tsundoku OS Contributors"]
+version = "0.1.0"
+
+[workspace.dependencies]
+bitflags = { version = "2.13.2", default-features = false }
+limine = "0.5.0"
+spin = { version = "0.12.3", default-features = false, features = ["mutex", "spin_mutex", "once", "rwlock"] }
+x86_64 = { version = "0.15.5", default-features = false, features = ["instructions", "abi_x86_interrupt"] }
+tsundoku-abi = { path = "crates/tsundoku-abi" }

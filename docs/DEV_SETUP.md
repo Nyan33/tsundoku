@@ -36,11 +36,18 @@ Invoke-WebRequest -Uri "https://static.rust-lang.org/rustup/dist/x86_64-pc-windo
 Стандартный установщик QEMU на Windows требует прав администратора (UAC) для установки в `C:\Program Files\qemu`:
 
 ```powershell
-# Запустить из PowerShell с правами администратора:
+# Вариант A: из PowerShell с правами администратора:
 winget install --id SoftwareFreedomConservancy.QEMU --exact --accept-package-agreements --accept-source-agreements
 ```
 
-В состав официальной сборки QEMU для Windows входит OVMF-прошивка `C:\Program Files\qemu\share\edk2-x86_64-code.fd`.
+Если прав администратора нет, официальный установщик QEMU можно распаковать с помощью 7-Zip в пользовательский каталог `%LOCALAPPDATA%\Programs\qemu` (который автоматически проверяется в `cargo xtask check-env`):
+
+```powershell
+# Вариант B: пользовательская распаковка без UAC
+& "C:\Program Files\7-Zip\7z.exe" x -y "-o$env:LOCALAPPDATA\Programs\qemu" "<путь к qemu-w64-setup.exe>"
+```
+
+В состав официальной сборки QEMU для Windows входит UEFI OVMF-прошивка `share\edk2-x86_64-code.fd`.
 
 ---
 
@@ -70,12 +77,16 @@ cargo xtask build-kernel
 
 ---
 
-## 5. Зафиксированный статус окружения (будет обновлён после установки)
+## 5. Зафиксированный статус окружения
 
-> Ниже фиксируются фактические версии инструментов на рабочей машине после выполнения шагов настройки.
+> Фактические версии инструментов и зависимостей, проверенные на рабочей машине.
 
 - **ОС хоста**: Windows AMD64
 - **Git**: `git version 2.53.0.windows.3`
 - **MSVC / VS**: установлен (`C:\Program Files\Microsoft Visual Studio\18\Community`)
-- **Rust / Cargo**: *ожидает установки*
-- **QEMU / OVMF**: *ожидает установки*
+- **Rust**: `rustc 1.102.0-nightly (4d56d8a17 2026-12-09)`
+- **Cargo**: `cargo 1.102.0-nightly (17f7fa48a 2026-12-05)`
+- **Target и компоненты**: `x86_64-unknown-none`, `rust-src`, `llvm-tools-preview`, `clippy`, `rustfmt`
+- **QEMU**: `QEMU emulator version 11.1.0 (v11.1.0-12130-ge470268ff4)` (`%LOCALAPPDATA%\Programs\qemu\qemu-system-x86_64.exe`)
+- **OVMF**: `%LOCALAPPDATA%\Programs\qemu\share\edk2-x86_64-code.fd`
+- **Зафиксированные крейты (`Cargo.lock`)**: `limine 0.5.0`, `x86_64 0.15.5`, `spin 0.12.3`, `bitflags 2.13.2`
