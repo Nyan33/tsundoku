@@ -61,7 +61,7 @@ tsundoku/
 | **M5** | Диски и 64-битная ФС `BunkoFS` | PCI, `blk-virtio` / `blk-ram`, 64-битная ФС `BunkoFS` (4 КБ блоки, экстенты, capability-поддеревья, поток `FsDelta`), `mkfs-bunko`. |
 | **M6** | Графовый шелл `Yomi` | Bash-эргономика (история, `Tab`, переменные, скрипты `*.yomi`, перенаправления, утилиты) + нативные команды графа (`wire`, `tap`, `swap`). |
 | **M7** | Редактор конфигов `Fude` | Консольный `nano`-подобный TUI-редактор (`Ctrl+O`/`X`/`W`/`K`/`U`), UTF-8, подсветка `.satsu.toml` и `.yomi` поверх `BunkoFS`. |
-| **M8** | **Первый GUI (`Byobu` + `Sumi`)** | Мышь, `display-fb` / `virtio-gpu-2d`, композитор `Byobu` на Zero-Copy листах `Kami`, терминал `Sumi` и визуальный оверлей Patchbay. |
+| **M8** | **Первый GUI (`Byobu` + `Sumi`)** | M8a: Zero-Copy листы `Kami`, `Sumi`, мышь/дисплей. M8b: скеоморфизм (Leopard), полка `Hondana`, треугольные кнопки-японские светофоры (слева/справа), Patchbay. |
 | **M9–M11** | Сеть, Linux ELF и 3D/Wine | `nic-virtio` + `smoltcp` (M9); `FOREIGN_ABI` + `LinuxPersonality` (M10); `VirtIO-GPU` Venus/Vulkan, Wayland-мост и Wine (M11). |
 
 ---
