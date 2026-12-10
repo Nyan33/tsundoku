@@ -22,6 +22,8 @@ Tsundoku OS изначально проектируется как **чисто 
    - Целевая архитектура первой очереди — **`x86_64`** (`x86_64-unknown-none`) с изоляцией машинно-зависимого кода в модуле `hal/` для бесшовного портирования на другие 64-битные платформы (`riscv64`, `aarch64`).
 3. **Непрерывная верификация (QEMU-оракул)**:
    - Этап считается завершённым только тогда, когда его сценарий воспроизводимо проходит в headless QEMU с таймаутом, сериальными assert-логами (COM1) и кодом возврата через `isa-debug-exit`.
+4. **Полиглотный userspace поверх C ABI (`Shiori`)**:
+   - Ring 0 ядро `Hon` остаётся строго на Rust, но userspace-узлы графа не привязаны к одному языку: бинарный `#[repr(C)]` ABI экспортируется как заголовок `include/shiori.h`, позволяя собирать статические ELF64-узлы на **C, C++, Zig и Rust** (включая встроенный **MicroPython/PocketPy**), а начиная с M10 — запускать Linux-бинарники на **Go** и **CPython**.
 
 ---
 
@@ -125,7 +127,7 @@ flowchart TD
 
 - **Цель**: вывести выполнение в Ring 3, запустить планировщик, реализовать системный вызов `sys_sync` и доказать работоспособность графа на классическом 3-узловом контуре: клавиатура → маршрутизатор → фреймбуферная консоль.
 - **Крейты и модули**:
-  - `crates/tsundoku-abi/`: расширение типовых payload для `KeyEventPayload`, `IrqEventPayload`, `ConsoleTextChunk`.
+  - `crates/tsundoku-abi/`: расширение типовых payload для `KeyEventPayload`, `IrqEventPayload`, `ConsoleTextChunk`, а также экспорт/генерация C-заголовка `include/shiori.h` (`MsgSlot`, `RingHeader`, `ControlPage`, inline `sys_sync`) для узлов на C и Zig (сборка через `zig cc`).
   - `crates/tsundoku-node/`: безопасная обёртка `RingReader` / `RingWriter` (SPSC lock-free с `Acquire`/`Release`), примитивы `ControlPageClient`, цикл событий `NodeLoop`.
   - `crates/tsundoku-kernel/src/`:
     - `arch/x86_64/syscall.rs` — настройка MSR (`EFER.SCE`, `STAR`, `LSTAR`, `FMASK`), `SWAPGS`, быстрый трамплин входа/выхода только для `SYS_SYNC_NR` (+ временный bootstrap subop до появления `Shisho`).
@@ -232,6 +234,7 @@ flowchart TD
       - `swap <node> <binary>` — ручной вызов 5-фазного hot-swap узла;
       - `profile load <file.satsu.toml>` — запуск подграфа из файла на `BunkoFS`.
   - Консольный протокол ANSI/VT-последовательностей в `fb-console` (цвета, позиционирование курсора, очистка строк — необходимая база и для `Yomi`, и для `Fude`).
+  - *(Опциональный полиглотный модуль)* Скриптовый узел `nodes/py-script` на базе **MicroPython / PocketPy** (скомпилированный на C через `include/shiori.h` и `zig cc`) для прототипирования фильтров Patchbay на Python прямо в живом графе.
 - **Что видит пользователь**: полноценная командная строка на экране ОС; можно ходить по каталогам `BunkoFS`, писать скрипты, смотреть список живых узлов графа и на лету переподключать потоки.
 - **Definition of Done (QEMU-оракул)**:
   - Сценарный автотест в `Yomi`: выполнение скрипта `test.yomi` (создание директории, запись файла, чтение через пайп `cat | grep`, проверка статуса выхода), а также выполнение `nodes` и `wire`/`tap` с проверкой результата через serial-вывод.
@@ -348,6 +351,8 @@ tsundoku/
 ├── configs/
 │   ├── boot.satsu.toml         # Декларативная топология узлов и профили по умолчанию
 │   └── byobu.satsu.toml        # Настройки композитора (window_controls = "left" | "right", тема, Dock)
+├── include/
+│   └── shiori.h                # C/C++/Zig-совместимый заголовок ABI Shiori (M2+)
 ├── crates/
 │   ├── tsundoku-abi/           # Shiori: MsgSlot, PortRing, ControlPage, схемы (M0+)
 │   ├── tsundoku-node/          # Shiori runtime для userspace-узлов (M0+)

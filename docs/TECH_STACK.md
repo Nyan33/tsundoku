@@ -8,7 +8,8 @@
 
 | Слой | Выбранная технология | Альтернативы | Причина выбора |
 | :--- | :--- | :--- | :--- |
-| **Язык (ядро, ABI, узлы, xtask)** | **Rust (`nightly`)** (`#![no_std]` + `std` для `xtask`) | C / C++ / Zig | Аппаратная модель Move-владения зеркально отражает идиомы Rust; единый крейт `tsundoku-abi` без дублирования заголовков; встроенный `rust-lld` не требует cross-GCC/MinGW на Windows. |
+| **Язык Ring 0 (`Hon`) и ABI (`Shiori`)** | **Rust (`nightly`)** (`#![no_std]` + `std` для `xtask`) | C / Zig | Аппаратная модель Move-владения зеркально отражает идиомы Rust; единый крейт `tsundoku-abi` без смешения языков в Ring 0; встроенный `rust-lld` собирает ELF64 на Windows без WSL. |
+| **Языки userspace-узлов (Patchbay)** | **Полиглотная модель поверх `Shiori` C ABI** (**Rust, C, Zig, C++, MicroPython**; **Go/CPython** с M10) | Моноязыковая ОС на одном Rust | Бинарный `#[repr(C)]` контракт (`include/shiori.h` + `sys_sync`) позволяет писать статические ELF64-узлы на C/C++/Zig/Rust, подключать `MicroPython` и запускать Linux-софт на Go/Python через `FOREIGN_ABI`. |
 | **Целевая архитектура** | **`x86_64`** (`x86_64-unknown-none`) первой очереди | `riscv64`, `aarch64` | Максимальная скорость и точность эмуляции/виртуализации, наличие `PCID` и `isa-debug-exit` в QEMU, зрелые крейты (`x86_64`) и прямая совместимость с десктопным Linux/Windows софтом. HAL изолирован для будущего порта на `riscv64`. |
 | **Загрузчик и протокол** | **Limine** (UEFI, Limine Boot Protocol v8+) | GRUB / Multiboot2 / кастомный UEFI-стаб | Сразу переводит CPU в 64-bit Long Mode, даёт HHDM, карту памяти, линейный framebuffer, SMP и передаёт ELF userspace-узлы как `ModuleRequest` без написания драйвера ФС в ядре на этапе M1–M3. |
 | **Сборка и оркестрация** | **Cargo Workspace + `cargo xtask`** (чистый Rust) | Makefile + Bash + `xorriso` | Кроссплатформенно работает на Windows (PowerShell) без WSL/MSYS2; генерирует boot-директорию/FAT32 ESP образ на чистом Rust без внешней утилиты `xorriso`. |
@@ -29,6 +30,22 @@
 - `crates/tsundoku-node`: `#![no_std]` (поддержка `alloc` опционально), содержит `sys_sync` через inline `asm!("syscall")` на `target_os = "none"` и тестовую заглушку на хосте.
 - `crates/tsundoku-kernel`: `#![no_std]`, `#![no_main]`, target `x86_64-unknown-none`, `code-model=kernel`, `relocation-model=static`, кастомный `linker.ld` в higher-half (`0xffffffff80000000`).
 - `xtask`: полноценный `std` бинарник для хоста (оркестрация сборки, формирование UEFI ESP/Limine образа, запуск QEMU-оракула).
+
+### 2.3. Полиглотная модель userspace-узлов (`Shiori` C ABI)
+
+Чтобы не запирать экосистему внутри одного языка, **Tsundoku OS разделяет язык ядра и языки узлов**:
+
+1. **Единый язык ядра (`Hon`)**: Ring 0 микроядро и инварианты владения фреймами пишутся строго на **Rust** без смешения языков внутри ядра — это исключает двойные линкеры и рассинхрон внутренних структур ядра.
+2. **Полиглотный userspace через `include/shiori.h`**: ABI `tsundoku-abi` строго `#[repr(C)]`, не зависит от Rust-лайаута и экспортируется как единый заголовок **`include/shiori.h`** (структуры `MsgSlot`, `PageTransferDesc`, `RingHeader`, `ControlPage` и inline-обёртка над `syscall` `sys_sync`). Любой язык, способный выдать статический freestanding ELF64 (`x86_64-unknown-none`), может быть равноправным узлом Patchbay.
+
+| Язык | Роль в Tsundoku OS | Когда и как применяется |
+| :--- | :--- | :--- |
+| **Rust** | Ядро `Hon`, супервизор `Shisho`, ФС `BunkoFS`, композитор `Byobu`, `xtask` | Базовый язык системного каркаса и Ring 0 (M0+). |
+| **C** | Freestanding userspace-узлы, портирование системных библиотек (`mlibc`/`musl`, DRM/KMS, Mesa, Wayland), встроенные интерпретаторы | Через `include/shiori.h` начиная с M2–M3, а также в слое совместимости M10–M11. |
+| **Zig** | Freestanding userspace-узлы + кросс-компилятор `zig cc` / `zig c++` | Удобная сборка C/C++ ELF64-узлов прямо с Windows без MinGW/WSL; нативные узлы на Zig без скрытого рантайма. |
+| **C++** | Прикладные GUI-узлы, графические движки и портируемый софт (в т.ч. части Wine/браузеров) | После появления базового `libc` / `LinuxPersonality` (M10–M11), чтобы не городить костыли без `libstdc++` и исключений на M2–M5. |
+| **Go** | Сервисы и утилиты поверх `LinuxPersonality` (`FOREIGN_ABI`) | С этапа **M10**: Go-рантайм (GC, горутины, `futex`, `mmap`, `clone`) работает поверх Linux ABI без переписывания рантайма под bare-metal. |
+| **Python** | (1) Хост-инструменты (ассеты для `Byobu`, анализ логов QEMU);<br>(2) Внутри ОС — **MicroPython / PocketPy** (на C через `shiori.h`) и полноценный CPython | Скриптинг фильтров/узлов Patchbay на лёгком Python уже с M6–M8; полный CPython с библиотеками — с M10. |
 
 ---
 
