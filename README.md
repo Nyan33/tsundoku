@@ -1,80 +1,82 @@
 # Tsundoku OS
 
-**Tsundoku OS** — экспериментальная операционная система на базе **графового ядра с передачей владения памятью (Ownership-Dataflow Kernel)** и модульной userspace-среды **«Patchbay»**.
+**Tsundoku OS** is an experimental 64-bit operating system built around an **Ownership-Dataflow Graph Kernel** (**Hon**) and a modular **Patchbay** userspace environment.
 
-Вместо POSIX-парадигмы *«всё есть файл»* и сотен синхронных системных вызовов система строится как живой типизированный граф вычислительных узлов (драйверов, сервисов и приложений), обменивающихся сообщениями через разделяемые кольцевые буферы и передающих крупные данные через аппаратную move-семантику страниц MMU (Zero-Copy).
-
----
-
-## Ключевые архитектурные инварианты
-
-1. **Один системный вызов (`sys_sync`)**: взаимодействие ядра и userspace сведено к асинхронным кольцевым буферам в разделяемой памяти и единственному вызову ожидания/пробуждения `sys_sync(wait_mask, flags, timeout_ns)`. Высоконагруженные узлы могут работать в polling-режиме (`BUSY_POLL`) вообще без переключений в Ring 0.
-2. **Zero-Copy Page Transfer (Move-семантика в MMU)**: у любой физической страницы данных в каждый момент времени ровно один владелец. При передаче страницы через порт ядро атомарно вычёркивает маппинг из таблицы страниц отправителя и вписывает его получателю — гонки данных невозможны физически.
-3. **Топологическая изоляция вместо `root` и `/dev`**: в системе нет глобального пространства имён устройств или суперпользователя. Узел видит и может использовать ровно те порты и аппаратные capabilities, к которым подключён в графе.
-4. **Горячая замена и сквозная трассировка**: любой узел (драйвер звука, композитор, фильтр) можно поставить на паузу, заменить новой версией и переподключить без перезапуска зависимых программ, а между любыми портами — врезать узел-инспектор (Wiretap / Tee) для записи и детерминированного воспроизведения потока событий.
-5. **Слои совместимости как обычные узлы графа**: поддержка Linux ELF (`FOREIGN_ABI` Syscall Redirection по модели Fuchsia Starnix) и Windows PE (через Wine) не раздувает Ring 0, а живёт в изолированных userspace-узлах с обычными портами `DisplayOut`, `AudioOut`, `InputIn`, `Fs`, `Net`.
+Instead of the classic POSIX *"everything is a file"* paradigm and hundreds of synchronous syscalls, the OS runs as a live typed graph of isolated nodes (drivers, services, and applications) communicating via shared-memory ring buffers and passing bulk data through hardware MMU page-ownership moves (Zero-Copy).
 
 ---
 
-## Структура репозитория
+## Core Architectural Invariants
+
+1. **Single Data-Plane Syscall (`sys_sync`)**: Kernel–userspace interaction reduces to asynchronous shared-memory ring buffers (`PortRing`) and a single wait/notify syscall `sys_sync(wait_mask, flags, timeout_ns)`. High-throughput nodes can run in `BUSY_POLL` mode with zero Ring 0 transitions.
+2. **Zero-Copy Page Transfer (MMU Move Semantics)**: Every physical data page has strictly one owner at any point in time. Sending a page over a port atomically unmaps it from the sender's page tables and maps it into the receiver's — data races are physically impossible.
+3. **Topological Isolation Instead of `root` and `/dev`**: There is no global device namespace or superuser. A node only sees the typed ports and hardware capabilities wired to it in the graph.
+4. **Hot-Swap & End-to-End Wiretapping**: Any node (driver, compositor, filter) can be paused, replaced, and rewired live without crashing consumers, while inspector nodes (`Kagami`) can tap any connection for logging or deterministic replay.
+5. **Polyglot Userspace & Compatibility Layers**: Because `Shiori` defines a clean `#[repr(C)]` binary ABI over static ELF64 executables and `sys_sync`, userspace graph nodes are not locked to a single language (Rust, C, C++, or Zig can coexist natively). Linux ELF (`FOREIGN_ABI` syscall redirection) and Windows PE (via Wine) run as ordinary userspace graph nodes.
+
+---
+
+## Repository Structure
 
 ```text
 tsundoku/
-├── .cargo/config.toml         # Алиас `cargo xtask` и общие настройки Cargo
-├── Cargo.toml                 # Корневой Cargo Workspace
-├── rust-toolchain.toml        # Фиксация nightly Rust, компонентов и target x86_64-unknown-none
+├── .cargo/config.toml         # `cargo xtask` alias and workspace Cargo settings
+├── Cargo.toml                 # Root Cargo Workspace
+├── rust-toolchain.toml        # Pinned nightly Rust toolchain and x86_64-unknown-none target
 ├── README.md
 ├── docs/
-│   ├── ARCHITECTURE.md        # Полная спецификация ядра, ABI, MMU-move, Patchbay и стек
-│   ├── ROADMAP.md             # Подробная дорожная карта (M0 → M8 до первого GUI + M9–M11)
-│   ├── TECH_STACK.md          # Выбор технологического стека и обоснование альтернатив
-│   └── DEV_SETUP.md           # Настройка окружения, тулчейн и проверка QEMU
+│   ├── ARCHITECTURE.md        # Ring 0 boundaries, sys_sync, MMU move, Patchbay, compat layers
+│   ├── ROADMAP.md             # Detailed 64-bit roadmap (M0 → M8 first GUI + M9–M11)
+│   ├── TECH_STACK.md          # Language, bootloader, build, and QEMU oracle choices
+│   └── DEV_SETUP.md           # Environment setup, toolchain, and QEMU/OVMF verification
 ├── crates/
-│   ├── tsundoku-abi/          # #![no_std] ABI-контракты (MsgSlot, RingHeader, SchemaId, sys_sync)
-│   ├── tsundoku-node/         # #![no_std] runtime-обёртка для userspace-узлов графа
-│   └── tsundoku-kernel/       # Крошечное Ring 0 ядро под Limine (x86_64-unknown-none)
-└── xtask/                     # Автоматизация сборки, check-env и будущего запуска QEMU-оракула
+│   ├── tsundoku-abi/          # Shiori: #![no_std] ABI contracts (MsgSlot, RingHeader, SchemaId)
+│   ├── tsundoku-node/         # Shiori: #![no_std] userspace runtime & sys_sync wrapper
+│   └── tsundoku-kernel/       # Hon: minimal 64-bit Ring 0 kernel for Limine (x86_64-unknown-none)
+└── xtask/                     # Build automation, check-env, and QEMU oracle runner
 ```
 
 ---
 
-## Документация
+## Documentation
 
-- [Дорожная карта до первого GUI (`docs/ROADMAP.md`)](docs/ROADMAP.md) — подробная декомпозиция этапов M0 → M8 (`Hon`, `Shiori`, `Shisho`, `BunkoFS`, `Yomi`, `Fude`, `Byobu`, `Kami`, `Sumi`) и горизонт M9–M11.
-- [Архитектура системы (`docs/ARCHITECTURE.md`)](docs/ARCHITECTURE.md) — границы Ring 0, `sys_sync`, структура 64-байтного `MsgSlot`, протокол Zero-Copy Page Transfer, capability-изоляция, горячая замена узлов, `FOREIGN_ABI` и графический стек.
-- [Технологический стек (`docs/TECH_STACK.md`)](docs/TECH_STACK.md) — выбор Rust (`nightly`, `#![no_std]`), Limine, `x86_64`, `xtask` и QEMU/OVMF.
-- [Настройка окружения (`docs/DEV_SETUP.md`)](docs/DEV_SETUP.md) — установка Rust, QEMU/OVMF и проверка сборки.
+> Note: Detailed design specifications in `docs/` are currently written in Russian.
+
+- [Roadmap to First GUI (`docs/ROADMAP.md`)](docs/ROADMAP.md) — full breakdown of milestones M0 → M8 (`Hon`, `Shiori`, `Shisho`, `BunkoFS`, `Yomi`, `Fude`, `Byobu`, `Hondana`, `Kami`, `Sumi`) and M9–M11 horizon.
+- [System Architecture (`docs/ARCHITECTURE.md`)](docs/ARCHITECTURE.md) — Ring 0 limits, `sys_sync`, 64-byte `MsgSlot` layout, Zero-Copy MMU transfers, capability isolation, hot-swap protocol, `FOREIGN_ABI`, and graphics stack.
+- [Tech Stack (`docs/TECH_STACK.md`)](docs/TECH_STACK.md) — rationale for Rust (`nightly`, `#![no_std]`), Limine, `x86_64`, `xtask`, and QEMU/OVMF.
+- [Developer Setup (`docs/DEV_SETUP.md`)](docs/DEV_SETUP.md) — toolchain installation and verified host environment versions.
 
 ---
 
 ## Roadmap (M0 → M8 + M9–M11)
 
-Подробные технические чек-листы, форматы и критерии приёмки см. в [docs/ROADMAP.md](docs/ROADMAP.md).
+See [docs/ROADMAP.md](docs/ROADMAP.md) for concrete technical checklists and QEMU-oracle acceptance criteria.
 
-| Этап | Цель | Ключевые компоненты и критерий готовности |
+| Milestone | Goal | Key Components & Definition of Done |
 | :--- | :--- | :--- |
-| **M0** | Инженерный фундамент *(✅)* | Git, документация, Cargo workspace, `tsundoku-abi` (`Shiori`) с unit-тестами, сборка ELF64-заглушки `Hon` под Limine. |
-| **M1** | «QEMU-оракул» и 64-битный Ring 0 | Загрузка UEFI/Limine в QEMU, COM1-логи, GDT/IDT/TSS, APIC, PMM (`FrameMeta`), VMM (4-level paging + HHDM), `isa-debug-exit`. |
-| **M2** | Кольца `Shiori` и Ring 3 прототип | `SYSCALL`/`SYSRET`, планировщик, `ControlPage`, `PortRing`, `sys_sync`, 3-узловой контур (`kbd-ps2` → `router-demo` → `fb-console`). |
-| **M3** | Move-семантика в MMU (Zero-Copy) | `PAGE_TRANSFER`, batching, `PCID`/`INVPCID`, тест передачи страниц и fail-fast `#PF` при доступе к отданной странице. |
-| **M4** | Библиотекарь `Shisho` и `Kagami` | Графовый супервизор `Shisho`, конфиги `*.satsu.toml`, 5-фазный hot-swap без падения клиентов, Wiretap/replay-инспектор `Kagami`. |
-| **M5** | Диски и 64-битная ФС `BunkoFS` | PCI, `blk-virtio` / `blk-ram`, 64-битная ФС `BunkoFS` (4 КБ блоки, экстенты, capability-поддеревья, поток `FsDelta`), `mkfs-bunko`. |
-| **M6** | Графовый шелл `Yomi` | Bash-эргономика (история, `Tab`, переменные, скрипты `*.yomi`, перенаправления, утилиты) + нативные команды графа (`wire`, `tap`, `swap`). |
-| **M7** | Редактор конфигов `Fude` | Консольный `nano`-подобный TUI-редактор (`Ctrl+O`/`X`/`W`/`K`/`U`), UTF-8, подсветка `.satsu.toml` и `.yomi` поверх `BunkoFS`. |
-| **M8** | **Первый GUI (`Byobu` + `Sumi`)** | M8a: Zero-Copy листы `Kami`, `Sumi`, мышь/дисплей. M8b: скеоморфизм (Leopard), полка `Hondana`, треугольные кнопки-японские светофоры (слева/справа), Patchbay. |
-| **M9–M11** | Сеть, Linux ELF и 3D/Wine | `nic-virtio` + `smoltcp` (M9); `FOREIGN_ABI` + `LinuxPersonality` (M10); `VirtIO-GPU` Venus/Vulkan, Wayland-мост и Wine (M11). |
+| **M0** | Foundation *(✅)* | Git repo, specs, Cargo workspace, `tsundoku-abi` (`Shiori`) unit tests, ELF64 `Hon` kernel stub under Limine. |
+| **M1** | QEMU Oracle & Early 64-bit Ring 0 | UEFI/Limine boot in QEMU, COM1 serial logs, GDT/IDT/TSS, APIC, PMM (`FrameMeta`), VMM (4-level paging + HHDM), `isa-debug-exit`. |
+| **M2** | `Shiori` Rings & Ring 3 Prototype | `SYSCALL`/`SYSRET`, scheduler, `ControlPage`, `PortRing`, `sys_sync`, 3-node loop (`kbd-ps2` → `router-demo` → `fb-console`). |
+| **M3** | MMU Move Semantics (Zero-Copy) | `PAGE_TRANSFER`, batching, `PCID`/`INVPCID`, cross-node page transfer test + fail-fast `#PF` on sender use-after-move. |
+| **M4** | Librarian `Shisho` & `Kagami` | Graph supervisor `Shisho`, `*.satsu.toml` profiles, 5-phase live hot-swap, `Kagami` wiretap/tee & replay node. |
+| **M5** | Storage & 64-bit `BunkoFS` | PCI, `blk-virtio` / `blk-ram`, 64-bit `BunkoFS` (4 KiB blocks, extents, capability subtrees, `FsDelta` stream), `mkfs-bunko`. |
+| **M6** | Graph Shell `Yomi` | Bash-like ergonomics (history, `Tab`, variables, `*.yomi` scripts, redirections, coreutils) + native Patchbay commands (`wire`, `tap`, `swap`). |
+| **M7** | Config Editor `Fude` | `nano`-style console TUI editor (`^O`/`^X`/`^W`/`^K`/`^U`), UTF-8, `.satsu.toml` & `.yomi` highlighting over `BunkoFS`. |
+| **M8** | **First GUI (`Byobu` + `Sumi`)** | **M8a**: mouse/display drivers, Zero-Copy `Kami` surfaces, `Sumi` terminal. **M8b**: Leopard-inspired skeuomorphism, `Hondana` dock, configurable left/right rounded-triangle Japanese traffic-light buttons, Patchbay overlay. |
+| **M9–M11** | Networking, Linux ELF & 3D/Wine | `nic-virtio` + `smoltcp` (M9); `FOREIGN_ABI` + `LinuxPersonality` (M10); `VirtIO-GPU` Venus/Vulkan, Wayland bridge & Wine (M11). |
 
 ---
 
-## Быстрый старт (текущий этап M0)
+## Quick Start (Current Stage: M0)
 
 ```powershell
-# Проверка установленного окружения (Rust, target x86_64-unknown-none, QEMU/OVMF)
+# Verify installed toolchain (Rust nightly, x86_64-unknown-none, QEMU/OVMF)
 cargo xtask check-env
 
-# Запуск unit-тестов ABI и библиотек на хосте
+# Run host unit tests for ABI and node primitives
 cargo test
 
-# Кросс-компиляция ядра в ELF64 под Limine (x86_64-unknown-none)
+# Cross-compile the higher-half ELF64 kernel (x86_64-unknown-none)
 cargo xtask build-kernel
 ```
