@@ -5,7 +5,7 @@ use core::slice;
 
 use limine::memory_map::{Entry, EntryType};
 use spin::Mutex;
-use tsundoku_abi::PAGE_SIZE;
+use tsundoku_abi::{AbiError, NodeId, PAGE_SIZE};
 use x86_64::PhysAddr;
 use x86_64::structures::paging::{FrameAllocator, PhysFrame, Size4KiB};
 
@@ -17,6 +17,7 @@ pub const FRAME_BOOT_RECLAIMABLE: u16 = 1 << 1;
 pub const FRAME_RESERVED: u16 = 1 << 2;
 #[allow(dead_code)]
 pub const FRAME_MMIO: u16 = 1 << 3;
+pub const FRAME_USER_OWNED: u16 = 1 << 4;
 
 /// Per-4KiB physical frame metadata required for MMU Move ownership tracking.
 #[repr(C)]
@@ -306,6 +307,103 @@ pub fn alloc_zeroed_frame() -> Option<PhysFrame<Size4KiB>> {
         core::ptr::write_bytes(ptr, 0, PAGE_SIZE);
     }
     Some(frame)
+}
+
+/// Allocates a single zeroed 4 KiB physical frame owned by a Ring 3 node (`FRAME_USER_OWNED`).
+pub fn alloc_user_owned_frame(owner: NodeId) -> Option<PhysFrame<Size4KiB>> {
+    let frame = alloc_zeroed_frame()?;
+    let idx = (frame.start_address().as_u64() as usize) / PAGE_SIZE;
+    hal::without_interrupts(|| {
+        let mut guard = PMM.lock();
+        if let Some(state) = guard.as_mut()
+            && let Some(meta) = state.frames.get_mut(idx)
+        {
+            meta.flags = FRAME_USER_OWNED;
+            meta.owner_node = owner.0;
+            meta.pin_count = 0;
+        }
+    });
+    Some(frame)
+}
+
+/// Validates that `frame` is a transferable user-owned page belonging to `expected_owner` with `pin_count == 0`.
+pub fn verify_transferable(
+    frame: PhysFrame<Size4KiB>,
+    expected_owner: NodeId,
+) -> Result<(), AbiError> {
+    let idx = (frame.start_address().as_u64() as usize) / PAGE_SIZE;
+    hal::without_interrupts(|| {
+        let guard = PMM.lock();
+        let state = guard.as_ref().ok_or(AbiError::InvalidArg)?;
+        let meta = state.frames.get(idx).ok_or(AbiError::BadAddress)?;
+        if meta.flags != FRAME_USER_OWNED {
+            return Err(AbiError::PermissionDenied);
+        }
+        if meta.owner_node != expected_owner.0 {
+            return Err(AbiError::NotOwner);
+        }
+        if meta.pin_count > 0 {
+            return Err(AbiError::PinnedByDma);
+        }
+        Ok(())
+    })
+}
+
+/// Atomically transfers ownership of `frame` from `from` to `to` and increments its generation.
+pub fn commit_frame_owner(
+    frame: PhysFrame<Size4KiB>,
+    from: NodeId,
+    to: NodeId,
+) -> Result<u32, AbiError> {
+    let idx = (frame.start_address().as_u64() as usize) / PAGE_SIZE;
+    hal::without_interrupts(|| {
+        let mut guard = PMM.lock();
+        let state = guard.as_mut().ok_or(AbiError::InvalidArg)?;
+        let meta = state.frames.get_mut(idx).ok_or(AbiError::BadAddress)?;
+        if meta.flags != FRAME_USER_OWNED {
+            return Err(AbiError::PermissionDenied);
+        }
+        if meta.owner_node != from.0 {
+            return Err(AbiError::NotOwner);
+        }
+        if meta.pin_count > 0 {
+            return Err(AbiError::PinnedByDma);
+        }
+        meta.owner_node = to.0;
+        meta.generation = meta.generation.wrapping_add(1);
+        Ok(meta.generation)
+    })
+}
+
+/// Reclaims all unpinned `FRAME_USER_OWNED` frames owned by a terminated/dead node.
+pub fn reclaim_node_frames(dead_owner: NodeId) -> usize {
+    if dead_owner.0 == 0 {
+        return 0;
+    }
+    hal::without_interrupts(|| {
+        let mut guard = PMM.lock();
+        let Some(state) = guard.as_mut() else {
+            return 0;
+        };
+        let mut reclaimed = 0usize;
+        for (idx, meta) in state.frames.iter_mut().enumerate() {
+            if meta.flags == FRAME_USER_OWNED
+                && meta.owner_node == dead_owner.0
+                && meta.pin_count == 0
+            {
+                meta.flags = FRAME_FREE;
+                meta.owner_node = 0;
+                meta.generation = meta.generation.wrapping_add(1);
+                state.kernel_frames = state.kernel_frames.saturating_sub(1);
+                state.free_frames += 1;
+                if idx > 0 && idx < state.next_hint {
+                    state.next_hint = idx;
+                }
+                reclaimed += 1;
+            }
+        }
+        reclaimed
+    })
 }
 
 /// Returns the Limine Higher-Half Direct Map offset.

@@ -48,6 +48,18 @@ pub const USER_RING_STRIDE: u64 = 0x0001_0000;
 /// Base lower-half virtual address for device MMIO mappings (e.g., linear framebuffer).
 pub const USER_MMIO_BASE_VADDR: u64 = 0x0000_0000_4000_0000;
 
+/// Base lower-half virtual address for a node's initial owned Zero-Copy page arena.
+pub const USER_ARENA_BASE_VADDR: u64 = 0x0000_0000_5000_0000;
+
+/// Base lower-half virtual address for kernel-assigned `PAGE_TRANSFER` receive mappings.
+pub const USER_RECV_ARENA_BASE_VADDR: u64 = 0x0000_0000_6000_0000;
+
+/// Default number of initial 4 KiB owned pages mapped into each Ring 3 node's arena (128 KiB).
+pub const DEFAULT_USER_ARENA_PAGES: usize = 32;
+
+/// Maximum `PAGE_TRANSFER` slots processed per single `sys_sync` batch before TLB barrier.
+pub const MAX_TRANSFER_BATCH: usize = 64;
+
 /// Top of initial Ring 3 user stack (exclusive).
 pub const USER_STACK_TOP: u64 = 0x0000_7FFF_F000_0000;
 
@@ -764,6 +776,45 @@ impl FramebufferMeta {
     };
 }
 
+/// 16-byte inline metadata stored in [`PageTransferDesc::inline_meta`] for `FRAMEBUFFER_V1` banners.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct BannerFrameMeta {
+    pub width: u32,
+    pub height: u32,
+    pub frame_id: u32,
+    pub checksum: u32,
+}
+
+impl BannerFrameMeta {
+    pub fn to_bytes(&self) -> [u8; 16] {
+        let mut out = [0u8; 16];
+        out[0..4].copy_from_slice(&self.width.to_le_bytes());
+        out[4..8].copy_from_slice(&self.height.to_le_bytes());
+        out[8..12].copy_from_slice(&self.frame_id.to_le_bytes());
+        out[12..16].copy_from_slice(&self.checksum.to_le_bytes());
+        out
+    }
+
+    pub fn from_bytes(buf: &[u8; 16]) -> Self {
+        let mut u32_buf = [0u8; 4];
+        u32_buf.copy_from_slice(&buf[0..4]);
+        let width = u32::from_le_bytes(u32_buf);
+        u32_buf.copy_from_slice(&buf[4..8]);
+        let height = u32::from_le_bytes(u32_buf);
+        u32_buf.copy_from_slice(&buf[8..12]);
+        let frame_id = u32::from_le_bytes(u32_buf);
+        u32_buf.copy_from_slice(&buf[12..16]);
+        let checksum = u32::from_le_bytes(u32_buf);
+        Self {
+            width,
+            height,
+            frame_id,
+            checksum,
+        }
+    }
+}
+
 /// Per-node 4 KiB control page shared between a Ring 3 node and the Ring 0 kernel.
 #[repr(C, align(4096))]
 #[derive(Debug)]
@@ -775,12 +826,16 @@ pub struct ControlPage {
     pub port_vaddrs: [u64; MAX_BOUND_PORTS],
     pub port_dirs: [u8; MAX_BOUND_PORTS],
     pub fb: FramebufferMeta,
+    pub arena_vaddr: u64,
+    pub arena_pages: u32,
+    pub _arena_pad: u32,
     pub _reserved: [u8; PAGE_SIZE
         - 24
         - MAX_BOUND_PORTS * size_of::<PortId>()
         - MAX_BOUND_PORTS * size_of::<u64>()
         - MAX_BOUND_PORTS
-        - size_of::<FramebufferMeta>()],
+        - size_of::<FramebufferMeta>()
+        - 16],
 }
 
 impl ControlPage {
@@ -794,12 +849,16 @@ impl ControlPage {
             port_vaddrs: [0u64; MAX_BOUND_PORTS],
             port_dirs: [PortDirection::Unused as u8; MAX_BOUND_PORTS],
             fb: FramebufferMeta::ZEROED,
+            arena_vaddr: 0,
+            arena_pages: 0,
+            _arena_pad: 0,
             _reserved: [0u8; PAGE_SIZE
                 - 24
                 - MAX_BOUND_PORTS * size_of::<PortId>()
                 - MAX_BOUND_PORTS * size_of::<u64>()
                 - MAX_BOUND_PORTS
-                - size_of::<FramebufferMeta>()],
+                - size_of::<FramebufferMeta>()
+                - 16],
         }
     }
 }
@@ -816,6 +875,7 @@ const _: () = {
     assert!(size_of::<RingMeta>() == CACHE_LINE_SIZE);
     assert!(size_of::<RingHeader>() == 3 * CACHE_LINE_SIZE);
     assert!(size_of::<FramebufferMeta>() == 32);
+    assert!(size_of::<BannerFrameMeta>() == 16);
     assert!(size_of::<ControlPage>() == PAGE_SIZE);
     assert!(align_of::<ControlPage>() == PAGE_SIZE);
 };

@@ -15,7 +15,7 @@ use x86_64::{PhysAddr, VirtAddr};
 
 use crate::arch::current::apic;
 use crate::hal;
-use crate::mm::pmm;
+use crate::mm::{pmm, transfer};
 use crate::sched;
 
 /// 3 contiguous 4 KiB pages hold `RingHeader` (192 B) + 128 `MsgSlot`s (8192 B) = 8384 B.
@@ -27,6 +27,7 @@ struct PortRecord {
     schema_id: SchemaId,
     ring_phys_base: u64,
     ring_hhdm_base: u64,
+    transfer_tail: u32,
     producer: Option<(NodeId, u8)>,
     consumer: Option<(NodeId, u8)>,
     irq_gsi: Option<u32>,
@@ -50,9 +51,14 @@ impl PortRegistry {
 static REGISTRY: Mutex<PortRegistry> = Mutex::new(PortRegistry::new());
 static IRQ1_COUNT: AtomicU32 = AtomicU32::new(0);
 
-// M2 QEMU oracle telemetry flags observed from userspace debug logs.
+// M2–M3 QEMU oracle telemetry flags observed from userspace debug logs & kernel hooks.
 pub static ORACLE_TIMEOUT_VERIFIED: AtomicBool = AtomicBool::new(false);
 pub static ORACLE_FB_LINE_VERIFIED: AtomicBool = AtomicBool::new(false);
+pub static ORACLE_ZC_TRANSFER_VERIFIED: AtomicBool = AtomicBool::new(false);
+pub static ORACLE_PINGPONG_VERIFIED: AtomicBool = AtomicBool::new(false);
+pub static ORACLE_UAM_RECEIVER_INTACT: AtomicBool = AtomicBool::new(false);
+pub static ORACLE_UAM_RECLAIMED_FRAMES: AtomicU32 = AtomicU32::new(0);
+pub static TOTAL_PAGES_TRANSFERRED: AtomicU32 = AtomicU32::new(0);
 
 /// Creates a new shared SPSC `PortRing` backed by contiguous zeroed physical frames.
 pub fn create_port(schema_id: SchemaId, irq_gsi: Option<u32>) -> Result<PortId, &'static str> {
@@ -80,6 +86,7 @@ pub fn create_port(schema_id: SchemaId, irq_gsi: Option<u32>) -> Result<PortId, 
             schema_id,
             ring_phys_base,
             ring_hhdm_base,
+            transfer_tail: 0,
             producer: None,
             consumer: None,
             irq_gsi,
@@ -223,10 +230,12 @@ pub fn handle_sys_sync(wait_mask: u64, raw_flags: u32, timeout_ns: u64) -> i64 {
         return AbiError::InvalidArg.to_syscall_ret();
     };
 
-    // Step 1: Flush outbound notifications from `ControlPage.notify_mask` to peer consumers.
+    // Step 1: Process pending Zero-Copy PAGE_TRANSFER batches & flush notifications to peers.
     let notify_mask = unsafe { (*cp_ptr).notify_mask.swap(0, Ordering::AcqRel) };
-    if notify_mask != 0 {
-        flush_notifications(cp_ptr, notify_mask);
+    if notify_mask != 0
+        && let Err(err) = flush_notifications(current_node, cp_ptr, notify_mask)
+    {
+        return err.to_syscall_ret();
     }
 
     if flags.contains(SyncFlags::NOTIFY_ONLY) {
@@ -278,9 +287,16 @@ pub fn handle_sys_sync(wait_mask: u64, raw_flags: u32, timeout_ns: u64) -> i64 {
     }
 }
 
-fn flush_notifications(cp_ptr: *mut ControlPage, notify_mask: u64) {
-    let mut wake_list: [(NodeId, u8); 16] = [(NodeId(0), 0); 16];
-    let mut wake_count = 0usize;
+fn flush_notifications(
+    sender_node: NodeId,
+    cp_ptr: *mut ControlPage,
+    notify_mask: u64,
+) -> Result<(), AbiError> {
+    // Gather `(port_id, ring_hhdm, transfer_tail, consumer_node, consumer_slot)` without holding REGISTRY
+    // across MMU transfer operations.
+    let mut work: [(PortId, u64, u32, NodeId, u8); 16] =
+        [(PortId(0), 0, 0, NodeId(0), 0); 16];
+    let mut work_count = 0usize;
 
     hal::without_interrupts(|| {
         let reg = REGISTRY.lock();
@@ -297,15 +313,39 @@ fn flush_notifications(cp_ptr: *mut ControlPage, notify_mask: u64) {
             }
             if let Some(port) = reg.ports.iter().find(|p| p.id == port_id)
                 && let Some((consumer_node, consumer_slot)) = port.consumer
-                && wake_count < wake_list.len()
+                && work_count < work.len()
             {
-                wake_list[wake_count] = (consumer_node, consumer_slot);
-                wake_count += 1;
+                work[work_count] = (
+                    port_id,
+                    port.ring_hhdm_base,
+                    port.transfer_tail,
+                    consumer_node,
+                    consumer_slot,
+                );
+                work_count += 1;
             }
         }
     });
 
-    for &(consumer_node, consumer_slot) in &wake_list[..wake_count] {
+    for &(port_id, ring_hhdm, mut t_tail, consumer_node, consumer_slot) in &work[..work_count] {
+        let batch = transfer::process_port_transfers(
+            sender_node,
+            consumer_node,
+            ring_hhdm,
+            &mut t_tail,
+        )?;
+
+        if batch.pages_moved > 0 {
+            TOTAL_PAGES_TRANSFERRED.fetch_add(batch.pages_moved as u32, Ordering::Relaxed);
+        }
+
+        hal::without_interrupts(|| {
+            let mut reg = REGISTRY.lock();
+            if let Some(port) = reg.ports.iter_mut().find(|p| p.id == port_id) {
+                port.transfer_tail = t_tail;
+            }
+        });
+
         if let Some(peer_cp) = sched::node_control_page(consumer_node) {
             // SAFETY: Valid HHDM ControlPage pointer.
             unsafe {
@@ -316,6 +356,8 @@ fn flush_notifications(cp_ptr: *mut ControlPage, notify_mask: u64) {
         }
         sched::wake_node(consumer_node);
     }
+
+    Ok(())
 }
 
 fn collect_ready_bits(cp_ptr: *mut ControlPage, wait_mask: u64) -> u64 {
@@ -350,13 +392,29 @@ fn collect_ready_bits(cp_ptr: *mut ControlPage, wait_mask: u64) -> u64 {
     ready
 }
 
-/// Observes diagnostic markers emitted by Ring 3 nodes during M2 QEMU oracle testing.
+/// Observes diagnostic markers emitted by Ring 3 nodes during M2–M3 QEMU oracle testing.
 pub fn observe_user_debug_log(node_name: &str, msg: &str) {
     if msg.contains("M2_SYNC_TIMEOUT_OK") {
         ORACLE_TIMEOUT_VERIFIED.store(true, Ordering::SeqCst);
     }
     if node_name == "fb-console" && msg.contains("M2_FB_RENDERED:tsundoku") {
         ORACLE_FB_LINE_VERIFIED.store(true, Ordering::SeqCst);
+    }
+    if node_name == "fb-console" && msg.contains("M3_ZC_TRANSFER_OK") {
+        ORACLE_ZC_TRANSFER_VERIFIED.store(true, Ordering::SeqCst);
+    }
+    if node_name == "router-demo" && msg.contains("M3_PINGPONG_OK") {
+        ORACLE_PINGPONG_VERIFIED.store(true, Ordering::SeqCst);
+    }
+    if node_name == "fb-console" && msg.contains("M3_UAM_RECEIVER_INTACT") {
+        ORACLE_UAM_RECEIVER_INTACT.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Records reclaimed owned frames when a faulting node is terminated.
+pub fn record_dead_node_reclaim(node_name: &str, reclaimed: usize) {
+    if node_name == "uam-probe" {
+        ORACLE_UAM_RECLAIMED_FRAMES.store(reclaimed as u32, Ordering::SeqCst);
     }
 }
 

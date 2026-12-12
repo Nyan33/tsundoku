@@ -1,7 +1,10 @@
 //! Virtual Memory Manager (VMM): 4-level paging over Limine HHDM, PCID, and Ring 3 AddressSpace.
 
+use core::sync::atomic::{AtomicU16, Ordering};
+
 use spin::Mutex;
 use tsundoku_abi::PAGE_SIZE;
+use x86_64::instructions::tlb::Pcid;
 use x86_64::registers::control::{Cr3, Cr3Flags, Cr4, Cr4Flags};
 use x86_64::structures::paging::{
     Mapper, OffsetPageTable, Page, PageTable, PageTableFlags, PhysFrame, Size4KiB, Translate,
@@ -23,17 +26,21 @@ struct VmmState {
 }
 
 static VMM: Mutex<Option<VmmState>> = Mutex::new(None);
+static NEXT_PCID: AtomicU16 = AtomicU16::new(1);
 
 /// Isolated 64-bit Ring 3 address space (own lower-half PML4[0..256], shared kernel upper-half).
 #[derive(Copy, Clone, Debug)]
 pub struct AddressSpace {
     pml4_frame: PhysFrame<Size4KiB>,
+    pcid: u16,
 }
 
 impl AddressSpace {
     /// Allocates a new user PML4 sharing the kernel higher-half (`256..512`) with clean lower-half.
     pub fn new_user() -> Result<Self, &'static str> {
         let pml4_frame = pmm::alloc_zeroed_frame().ok_or("out of memory for user PML4")?;
+        let raw_pcid = NEXT_PCID.fetch_add(1, Ordering::Relaxed);
+        let pcid = ((raw_pcid - 1) % 4095) + 1;
         hal::without_interrupts(|| {
             let guard = VMM.lock();
             let state = guard.as_ref().ok_or("VMM not initialized")?;
@@ -47,7 +54,7 @@ impl AddressSpace {
                     dst[idx] = src[idx].clone();
                 }
             }
-            Ok(Self { pml4_frame })
+            Ok(Self { pml4_frame, pcid })
         })
     }
 
@@ -55,6 +62,50 @@ impl AddressSpace {
     #[allow(dead_code)]
     pub fn pml4_frame(&self) -> PhysFrame<Size4KiB> {
         self.pml4_frame
+    }
+
+    #[inline]
+    pub fn pcid(&self) -> u16 {
+        self.pcid
+    }
+
+    /// Unmaps a 4 KiB lower-half user page without issuing an immediate TLB flush
+    /// (caller performs a single batched flush via `mm::tlb::flush_batch`).
+    pub fn unmap_user_page(&self, vaddr: VirtAddr) -> Result<PhysFrame<Size4KiB>, &'static str> {
+        if vaddr.as_u64() >= 0x0000_8000_0000_0000 {
+            return Err("unmap_user_page requires lower-half address");
+        }
+        let page = Page::<Size4KiB>::from_start_address(vaddr)
+            .map_err(|_| "unaligned user virtual address")?;
+        let hhdm = pmm::hhdm_offset();
+        hal::without_interrupts(|| {
+            // SAFETY: `self.pml4_frame` is a valid PML4 mapped via HHDM.
+            let mut mapper = unsafe {
+                let p4 = table_mut_from_frame(hhdm, self.pml4_frame);
+                OffsetPageTable::new(p4, VirtAddr::new(hhdm))
+            };
+            let (frame, flush) = mapper
+                .unmap(page)
+                .map_err(|_| "AddressSpace::unmap_user_page failed")?;
+            flush.ignore();
+            Ok(frame)
+        })
+    }
+
+    /// Translates a lower-half user virtual address inside this `AddressSpace`.
+    pub fn translate_user(&self, vaddr: VirtAddr) -> Option<PhysAddr> {
+        if vaddr.as_u64() >= 0x0000_8000_0000_0000 {
+            return None;
+        }
+        let hhdm = pmm::hhdm_offset();
+        hal::without_interrupts(|| {
+            // SAFETY: `self.pml4_frame` is a valid PML4 mapped via HHDM.
+            let mapper = unsafe {
+                let p4 = table_mut_from_frame(hhdm, self.pml4_frame);
+                OffsetPageTable::new(p4, VirtAddr::new(hhdm))
+            };
+            mapper.translate_addr(vaddr)
+        })
     }
 
     /// Maps a 4 KiB physical frame into lower-half Ring 3 virtual address `vaddr`.
@@ -112,11 +163,20 @@ impl AddressSpace {
         Ok(())
     }
 
-    /// Loads this address space's PML4 into `CR3`.
+    /// Loads this address space's PML4 into `CR3` (using hardware PCID when enabled).
     #[inline]
     pub fn switch_to(&self) {
         let (cur, _) = Cr3::read_raw();
         if cur != self.pml4_frame {
+            if pcid_enabled() {
+                if let Ok(pcid) = Pcid::new(self.pcid) {
+                    // SAFETY: `self.pml4_frame` shares kernel higher-half mappings identically.
+                    unsafe {
+                        Cr3::write_pcid(self.pml4_frame, pcid);
+                    }
+                    return;
+                }
+            }
             // SAFETY: `self.pml4_frame` shares kernel higher-half mappings identically.
             unsafe {
                 Cr3::write(self.pml4_frame, Cr3Flags::empty());
@@ -132,6 +192,15 @@ pub fn switch_to_kernel_space() {
     if let Some(frame) = kernel_pml4 {
         let (cur, _) = Cr3::read_raw();
         if cur != frame {
+            if pcid_enabled() {
+                if let Ok(pcid) = Pcid::new(0) {
+                    // SAFETY: `kernel_pml4` is the canonical Ring 0 page table root.
+                    unsafe {
+                        Cr3::write_pcid(frame, pcid);
+                    }
+                    return;
+                }
+            }
             // SAFETY: `kernel_pml4` is the canonical Ring 0 page table root.
             unsafe {
                 Cr3::write(frame, Cr3Flags::empty());

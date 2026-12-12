@@ -27,6 +27,8 @@ extern "C" {
 #define SHIORI_USER_RING_BASE_VADDR    0x0000000020000000ULL
 #define SHIORI_USER_RING_STRIDE        0x0000000000010000ULL
 #define SHIORI_USER_MMIO_BASE_VADDR    0x0000000040000000ULL
+#define SHIORI_USER_ARENA_BASE_VADDR   0x0000000050000000ULL
+#define SHIORI_USER_RECV_ARENA_VADDR   0x0000000060000000ULL
 
 /* SyncFlags */
 #define SHIORI_SYNC_WAIT_ANY       (1U << 0)
@@ -156,7 +158,10 @@ typedef struct alignas(4096) ShioriControlPage {
     uint64_t port_vaddrs[SHIORI_MAX_BOUND_PORTS];
     uint8_t port_dirs[SHIORI_MAX_BOUND_PORTS];
     ShioriFramebufferMeta fb;
-    uint8_t _reserved[2952];
+    uint64_t arena_vaddr;
+    uint32_t arena_pages;
+    uint32_t _arena_pad;
+    uint8_t _reserved[2936];
 } ShioriControlPage;
 
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L

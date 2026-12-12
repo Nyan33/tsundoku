@@ -8,7 +8,9 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use spin::Mutex;
 use tsundoku_abi::{
-    ControlPage, FramebufferMeta, NodeId, USER_CONTROL_PAGE_VADDR, USER_MMIO_BASE_VADDR,
+    ControlPage, DEFAULT_USER_ARENA_PAGES, FramebufferMeta, NodeId, PAGE_SIZE,
+    USER_ARENA_BASE_VADDR, USER_CONTROL_PAGE_VADDR, USER_MMIO_BASE_VADDR,
+    USER_RECV_ARENA_BASE_VADDR,
 };
 use x86_64::VirtAddr;
 use x86_64::structures::paging::PageTableFlags;
@@ -64,6 +66,8 @@ struct Task {
     fxsave: Box<FxSaveArea>,
     control_page_hhdm: Option<*mut ControlPage>,
     io_caps: Vec<IoPortCap>,
+    recv_arena_cursor: u64,
+    active_cpus_mask: u64,
 }
 
 // SAFETY: Access is serialized through the interrupt-disabled `SCHED` mutex on BSP.
@@ -110,6 +114,8 @@ pub fn init() {
             fxsave: Box::new(FxSaveArea::new_initial()),
             control_page_hhdm: None,
             io_caps: Vec::new(),
+            recv_arena_cursor: 0,
+            active_cpus_mask: 1,
         }));
         sched.current_idx = 0;
         sched.slice_remaining = QUANTUM_TICKS;
@@ -155,6 +161,22 @@ pub fn spawn_user_node(
         };
     }
 
+    let node_id = hal::without_interrupts(|| {
+        let mut sched = SCHED.lock();
+        let id = NodeId(sched.next_node_id);
+        sched.next_node_id += 1;
+        id
+    });
+
+    // Map initial owned Zero-Copy transfer arena (`DEFAULT_USER_ARENA_PAGES` x 4 KiB) for this node.
+    let arena_flags = PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE;
+    for i in 0..DEFAULT_USER_ARENA_PAGES {
+        let frame = pmm::alloc_user_owned_frame(node_id)
+            .ok_or("OOM allocating user owned Zero-Copy arena")?;
+        let va = VirtAddr::new(USER_ARENA_BASE_VADDR + (i * PAGE_SIZE) as u64);
+        space.map_user_page(va, frame, arena_flags)?;
+    }
+
     let mut kstack = Box::new([0u8; KERNEL_STACK_SIZE]);
     let kstack_top = ((kstack.as_mut_ptr() as u64) + KERNEL_STACK_SIZE as u64) & !0xF;
     let sel = gdt::selectors();
@@ -186,13 +208,13 @@ pub fn spawn_user_node(
 
     hal::without_interrupts(|| {
         let mut sched = SCHED.lock();
-        let node_id = NodeId(sched.next_node_id);
-        sched.next_node_id += 1;
 
         // SAFETY: `cp_hhdm` points to newly allocated 4 KiB ControlPage frame.
         unsafe {
             ptr::write(cp_hhdm, ControlPage::new(node_id));
             (*cp_hhdm).fb = fb_meta;
+            (*cp_hhdm).arena_vaddr = USER_ARENA_BASE_VADDR;
+            (*cp_hhdm).arena_pages = DEFAULT_USER_ARENA_PAGES as u32;
         }
 
         sched.tasks.push(Box::new(Task {
@@ -207,6 +229,8 @@ pub fn spawn_user_node(
             fxsave: Box::new(FxSaveArea::new_initial()),
             control_page_hhdm: Some(cp_hhdm),
             io_caps: io_caps.to_vec(),
+            recv_arena_cursor: USER_RECV_ARENA_BASE_VADDR,
+            active_cpus_mask: 0,
         }));
 
         Ok(node_id)
@@ -252,6 +276,35 @@ pub fn current_node_name() -> &'static str {
             .tasks
             .get(sched.current_idx)
             .map_or("hon-kernel", |t| t.name)
+    })
+}
+
+/// Allocates a contiguous virtual address range inside `node_id`'s receive arena for `PAGE_TRANSFER`.
+pub fn alloc_recv_vaddr(node_id: NodeId, page_count: u32) -> Option<u64> {
+    let bytes = (page_count as u64).checked_mul(PAGE_SIZE as u64)?;
+    hal::without_interrupts(|| {
+        let mut sched = SCHED.lock();
+        let task = sched.tasks.iter_mut().find(|t| t.node_id == node_id)?;
+        let base = task.recv_arena_cursor;
+        let next = base.checked_add(bytes)?;
+        // Cap receive arena window to 256 MiB below user stack.
+        if next >= USER_RECV_ARENA_BASE_VADDR + 256 * 1024 * 1024 {
+            return None;
+        }
+        task.recv_arena_cursor = next;
+        Some(base)
+    })
+}
+
+/// Returns the bitmask of CPUs where `node_id`'s address space is currently loaded in `CR3`.
+pub fn node_active_cpus_mask(node_id: NodeId) -> u64 {
+    hal::without_interrupts(|| {
+        let sched = SCHED.lock();
+        sched
+            .tasks
+            .iter()
+            .find(|t| t.node_id == node_id)
+            .map_or(0, |t| t.active_cpus_mask)
     })
 }
 
@@ -337,30 +390,52 @@ pub fn on_timer_tick(now_ticks: u64) {
     }
 }
 
-/// Terminates the currently faulting Ring 3 task and switches to the next runnable task.
+/// Terminates the currently faulting Ring 3 task, reclaims its owned frames, and switches away.
 pub fn kill_current_user_task() -> ! {
     hal::disable_interrupts();
-    let switch = {
+    let (dead_node_id, dead_node_name, switch) = {
         let mut sched = SCHED.lock();
         let cur = sched.current_idx;
+        let mut dead_id = NodeId(0);
+        let mut dead_name = "";
         if let Some(task) = sched.tasks.get_mut(cur)
             && task.is_user
         {
             task.state = TaskState::Dead;
+            task.active_cpus_mask = 0;
+            dead_id = task.node_id;
+            dead_name = task.name;
         }
         let next = pick_next_task(&sched, cur).unwrap_or(0);
         sched.current_idx = next;
         sched.slice_remaining = QUANTUM_TICKS;
         sched.tasks[next].state = TaskState::Running;
+        sched.tasks[next].active_cpus_mask = 1;
         let next_task = &sched.tasks[next];
         gdt::apply_io_caps(&next_task.io_caps);
         (
-            next_task.saved_rsp,
-            next_task.fxsave.0.as_ptr(),
-            next_task.kernel_stack_top,
-            next_task.address_space,
+            dead_id,
+            dead_name,
+            (
+                next_task.saved_rsp,
+                next_task.fxsave.0.as_ptr(),
+                next_task.kernel_stack_top,
+                next_task.address_space,
+            ),
         )
     };
+
+    if dead_node_id.0 != 0 {
+        let reclaimed = pmm::reclaim_node_frames(dead_node_id);
+        crate::klog!(
+            "MM",
+            "Reclaimed {} owned frames from dead node '{}' ({})",
+            reclaimed,
+            dead_node_name,
+            dead_node_id.0
+        );
+        crate::ipc::record_dead_node_reclaim(dead_node_name, reclaimed);
+    }
 
     let (new_rsp, new_fx, new_kstack_top, new_space) = switch;
     gdt::set_rsp0(VirtAddr::new(new_kstack_top));
@@ -397,7 +472,9 @@ fn schedule_locked_irqs_off() {
         if sched.tasks[cur].state == TaskState::Running {
             sched.tasks[cur].state = TaskState::Ready;
         }
+        sched.tasks[cur].active_cpus_mask = 0;
         sched.tasks[next].state = TaskState::Running;
+        sched.tasks[next].active_cpus_mask = 1;
         sched.current_idx = next;
         sched.slice_remaining = QUANTUM_TICKS;
 

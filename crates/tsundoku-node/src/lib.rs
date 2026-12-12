@@ -7,10 +7,10 @@ use core::sync::atomic::Ordering;
 
 pub use tsundoku_abi as abi;
 pub use tsundoku_abi::{
-    AbiError, ConsoleTextChunk, ControlPage, FramebufferMeta, IrqEventPayload, KeyEventPayload,
-    KeyModifiers, MAX_BOUND_PORTS, MsgFlags, MsgSlot, NodeId, PortDirection, PortId, PortState,
-    RING_SLOTS_OFFSET, RingHeader, SYS_DEBUG_LOG_NR, SYS_SYNC_NR, SchemaId, SyncFlags, WaitMask,
-    schema,
+    AbiError, BannerFrameMeta, ConsoleTextChunk, ControlPage, FrameCapId, FramebufferMeta,
+    IrqEventPayload, KeyEventPayload, KeyModifiers, MAX_BOUND_PORTS, MsgFlags, MsgSlot, NodeId,
+    PAGE_SIZE, PagePerms, PageTransferDesc, PortDirection, PortId, PortState, RING_SLOTS_OFFSET,
+    RingHeader, SYS_DEBUG_LOG_NR, SYS_SYNC_NR, SchemaId, SyncFlags, WaitMask, schema,
 };
 
 /// Invokes the single Tsundoku OS synchronization syscall (`sys_sync`).
@@ -290,6 +290,17 @@ impl ControlPageClient {
         }
     }
 
+    /// Returns `(arena_vaddr, arena_pages)` for this node's initial Zero-Copy owned page arena.
+    #[inline]
+    pub fn owned_arena(&self) -> Option<(u64, u32)> {
+        let p = self.page();
+        if p.arena_vaddr != 0 && p.arena_pages > 0 {
+            Some((p.arena_vaddr, p.arena_pages))
+        } else {
+            None
+        }
+    }
+
     pub fn open_reader(&self, slot: u8) -> Option<RingReader> {
         let idx = slot as usize;
         if idx >= MAX_BOUND_PORTS {
@@ -386,6 +397,124 @@ impl NodeLoop {
         };
         client.sync(wait_mask, flags, timeout_ns)
     }
+}
+
+/// Represents a contiguous region of 4 KiB pages exclusively owned by this node.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct OwnedPageSpan {
+    pub vaddr: u64,
+    pub page_count: u32,
+}
+
+impl OwnedPageSpan {
+    #[inline]
+    pub const fn byte_len(&self) -> usize {
+        (self.page_count as usize) * PAGE_SIZE
+    }
+
+    /// Returns a read-only byte slice of this owned page span.
+    ///
+    /// # Safety
+    /// Caller must still own the mapped span (i.e., before moving it via `send_pages`).
+    pub unsafe fn as_slice(&self) -> &[u8] {
+        unsafe { core::slice::from_raw_parts(self.vaddr as *const u8, self.byte_len()) }
+    }
+
+    /// Returns a mutable byte slice of this owned page span.
+    ///
+    /// # Safety
+    /// Caller must still own the writable mapped span (i.e., before moving it via `send_pages`).
+    pub unsafe fn as_mut_slice(&mut self) -> &mut [u8] {
+        unsafe { core::slice::from_raw_parts_mut(self.vaddr as *mut u8, self.byte_len()) }
+    }
+}
+
+/// Simple userspace tracker for fixed-size Zero-Copy page spans carved from a node's owned arena.
+pub struct OwnedPagePool {
+    base_vaddr: u64,
+    total_pages: u32,
+    next_page: u32,
+}
+
+impl OwnedPagePool {
+    pub const fn new(base_vaddr: u64, total_pages: u32) -> Self {
+        Self {
+            base_vaddr,
+            total_pages,
+            next_page: 0,
+        }
+    }
+
+    pub fn from_control_page(client: &ControlPageClient) -> Option<Self> {
+        let (vaddr, pages) = client.owned_arena()?;
+        Some(Self::new(vaddr, pages))
+    }
+
+    /// Carves a contiguous span of `page_count` owned 4 KiB pages from the initial arena.
+    pub fn take_span(&mut self, page_count: u32) -> Option<OwnedPageSpan> {
+        let end = self.next_page.checked_add(page_count)?;
+        if end > self.total_pages || page_count == 0 {
+            return None;
+        }
+        let vaddr = self.base_vaddr + (self.next_page as u64) * (PAGE_SIZE as u64);
+        self.next_page = end;
+        Some(OwnedPageSpan { vaddr, page_count })
+    }
+}
+
+/// Enqueues a zero-copy `PAGE_TRANSFER` slot moving ownership of `span` to the peer node,
+/// marks the output port for notification, and flushes via `sys_sync`.
+///
+/// After this call succeeds, `span` is unmapped from the sender's MMU (use-after-move traps `#PF`).
+#[allow(clippy::too_many_arguments)]
+pub fn send_pages(
+    client: &ControlPageClient,
+    writer: &mut RingWriter,
+    out_slot: u8,
+    schema_id: SchemaId,
+    span: OwnedPageSpan,
+    dst_hint_vaddr: u64,
+    perms: PagePerms,
+    meta: &[u8],
+) -> Result<(), AbiError> {
+    if meta.len() > 16 || !perms.is_wx_valid() {
+        return Err(AbiError::InvalidArg);
+    }
+    let mut inline_meta = [0u8; 16];
+    inline_meta[..meta.len()].copy_from_slice(meta);
+
+    let seq = writer.next_seq();
+    let desc = PageTransferDesc {
+        cap_or_batch_id: FrameCapId(u64::from(seq)),
+        src_vaddr: span.vaddr,
+        dst_hint_vaddr,
+        page_count: span.page_count,
+        page_order: 0,
+        perms,
+        meta_len: meta.len() as u16,
+        inline_meta,
+    };
+    let slot = MsgSlot::page_transfer(schema_id, seq, &desc)?;
+    writer.try_push(slot)?;
+    client.mark_notify(out_slot);
+    client.flush_notifications().map(|_| ())
+}
+
+/// Pops a zero-copy `PAGE_TRANSFER` message from `reader`, returning the received [`OwnedPageSpan`]
+/// (mapped at the kernel-assigned `dst_hint_vaddr`) along with its full [`PageTransferDesc`].
+pub fn recv_pages(reader: &mut RingReader) -> Result<(OwnedPageSpan, PageTransferDesc), AbiError> {
+    let slot = reader.try_pop()?;
+    let desc = slot.as_page_transfer().ok_or(AbiError::SchemaMismatch)?;
+    if desc.dst_hint_vaddr == 0 || desc.page_count == 0 {
+        return Err(AbiError::BadAddress);
+    }
+    Ok((
+        OwnedPageSpan {
+            vaddr: desc.dst_hint_vaddr,
+            page_count: desc.page_count,
+        },
+        desc,
+    ))
 }
 
 #[cfg(test)]
@@ -497,5 +626,57 @@ mod tests {
         let popped = reader.try_pop().unwrap();
         let decoded = ConsoleTextChunk::from_msg_slot(&popped).unwrap();
         assert_eq!(decoded.as_str(), Some("hello hon"));
+    }
+
+    #[test]
+    fn owned_page_pool_and_page_transfer_helpers_work() {
+        let mut mem = TestRingMem::<8> {
+            header: RingHeader::new(schema::FRAMEBUFFER_V1, PortId(9), 8),
+            slots: [MsgSlot::ZEROED; 8],
+        };
+        let ring_addr = (&raw mut mem) as usize as u64;
+
+        let mut cp = ControlPage::new(NodeId(5));
+        cp.arena_vaddr = 0x5000_0000;
+        cp.arena_pages = 32;
+        cp.bound_ports[0] = PortId(9);
+        cp.port_vaddrs[0] = ring_addr;
+        cp.port_dirs[0] = PortDirection::Output as u8;
+        cp.bound_ports[1] = PortId(9);
+        cp.port_vaddrs[1] = ring_addr;
+        cp.port_dirs[1] = PortDirection::Input as u8;
+
+        let client = unsafe { ControlPageClient::from_raw(&raw const cp) }.unwrap();
+        let mut pool = OwnedPagePool::from_control_page(&client).unwrap();
+        let s1 = pool.take_span(16).unwrap();
+        let s2 = pool.take_span(16).unwrap();
+        assert!(pool.take_span(1).is_none());
+        assert_eq!(s1.vaddr, 0x5000_0000);
+        assert_eq!(s2.vaddr, 0x5001_0000);
+
+        let mut writer = client.open_writer(0).unwrap();
+        let mut reader = client.open_reader(1).unwrap();
+        let meta = BannerFrameMeta {
+            width: 256,
+            height: 64,
+            frame_id: 1,
+            checksum: 0xABCD_1234,
+        };
+        send_pages(
+            &client,
+            &mut writer,
+            0,
+            schema::FRAMEBUFFER_V1,
+            s1,
+            0x6000_0000,
+            PagePerms::READ | PagePerms::WRITE,
+            &meta.to_bytes(),
+        )
+        .unwrap();
+
+        let (recv_span, desc) = recv_pages(&mut reader).unwrap();
+        assert_eq!(recv_span.vaddr, 0x6000_0000);
+        assert_eq!(recv_span.page_count, 16);
+        assert_eq!(BannerFrameMeta::from_bytes(&desc.inline_meta), meta);
     }
 }

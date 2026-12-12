@@ -291,6 +291,7 @@ extern "C" fn _start() -> ! {
 
     let pmm_initial = mm::pmm::init(memmap_entries, hhdm_offset).expect("PMM init failed");
     let pcid_enabled = mm::vmm::init(hhdm_offset);
+    let invpcid_enabled = mm::tlb::init();
     let pinned_pt_pages = mm::vmm::mark_active_page_tables_pinned();
     let reclaimed_frames = mm::pmm::reclaim_bootloader_memory();
     let pmm_after = mm::pmm::stats().expect("PMM stats after reclaim");
@@ -323,8 +324,9 @@ extern "C" fn _start() -> ! {
     );
     klog!(
         "VMM",
-        "4-level paging active, PCID={}, heap={} KiB @ {:#x}",
+        "4-level paging active, PCID={}, INVPCID={}, heap={} KiB @ {:#x}",
         pcid_enabled,
+        invpcid_enabled,
         mm::heap::HEAP_SIZE / 1024,
         mm::heap::HEAP_START
     );
