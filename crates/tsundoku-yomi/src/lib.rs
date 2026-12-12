@@ -17,12 +17,12 @@ use alloc::vec::Vec;
 
 /// Built-in commands used for `help` and `Tab` completion.
 pub const BUILTIN_COMMANDS: &[&str] = &[
-    "alias", "cat", "cd", "clear", "cp", "date", "df", "dmesg", "echo", "env", "export", "false",
-    "fetch", "free", "fude", "graph", "grep", "head", "help", "history", "kill", "ls", "lsblk",
-    "lspci", "mkdir", "monitor", "mv", "nano", "neofetch", "nodes", "pause", "poweroff", "profile",
-    "ps", "pwd", "qos", "rand", "reboot", "resume", "rm", "run", "source", "stat", "swap", "sync",
-    "sysinfo", "tap", "test", "top", "touch", "true", "uname", "unset", "unwire", "uptime", "wc",
-    "wire",
+    "alias", "cat", "cd", "clear", "cp", "date", "df", "dmesg", "du", "echo", "env", "export",
+    "false", "fetch", "find", "free", "fude", "graph", "grep", "head", "help", "history", "kill",
+    "ls", "lsblk", "lspci", "mkdir", "monitor", "mv", "nano", "neofetch", "nodes", "pause",
+    "poweroff", "profile", "ps", "pwd", "qos", "rand", "reboot", "restore", "resume", "rm", "run",
+    "source", "stat", "swap", "sync", "sysinfo", "tap", "test", "top", "touch", "trash", "tree",
+    "true", "uname", "unset", "unwire", "uptime", "wc", "wire",
 ];
 
 /// Host environment abstraction implemented by Ring 3 `nodes/yomi` (over `BunkoFS` + `Shisho`
@@ -797,7 +797,7 @@ impl YomiShell {
                 0,
                 String::from(
                     "\x1b[1;36mYomi\x1b[0m (Tsundoku OS Graph Shell M6)\n\
-                     Files (BunkoFS): ls [-l], cd, pwd, cat, fude/nano <file>, echo, touch, mkdir, cp, mv, rm, stat, grep, wc, head, sync\n\
+                     Files (BunkoFS): ls [-l], tree, find, du, cd, pwd, cat, fude/nano, echo, touch, mkdir, cp, mv, rm [-f|-r], trash [empty], restore, stat, grep, sync\n\
                      System & HW:     sysinfo (neofetch), top (monitor), free, df, lsblk, lspci, date, dmesg, rand, uname, uptime\n\
                      Processes:       nodes, graph, qos <node> <rt|ui|def|bg>, pause/resume <node>, kill <node>, wire, tap, swap, poweroff\n\
                      Syntax:          FOO=bar, $FOO, $(cmd), '...', \"...\", |, >, >>, <, if/for/while\n",
@@ -924,14 +924,109 @@ impl YomiShell {
                 }
             }
             "rm" => {
-                let Some(path) = args.first() else {
-                    return (1, "usage: rm <path>\n".into());
+                let force = args.iter().any(|a| a == "-f" || a == "-rf" || a == "-fr");
+                let recursive = args.iter().any(|a| a == "-r" || a == "-rf" || a == "-fr");
+                let Some(path) = args.iter().find(|a| !a.starts_with('-')) else {
+                    return (1, "usage: rm [-f] [-r] <path>\n".into());
                 };
                 let resolved = self.resolve_path(path);
-                match host.fs_unlink(&resolved) {
-                    Ok(()) => (0, String::new()),
-                    Err(e) => (1, format!("rm: {path}: error ({e})\n")),
+                if force || resolved.starts_with("/Trash/") {
+                    match rm_path(host, &resolved, recursive) {
+                        Ok(()) => (0, String::new()),
+                        Err(e) => (1, format!("rm: {path}: error ({e})\n")),
+                    }
+                } else {
+                    // Safe Trash (macOS / human-centric UX): move to `/Trash/<name>` instead of destroying!
+                    let _ = host.fs_mkdir("/Trash");
+                    let base = resolved.rsplit('/').next().unwrap_or("item");
+                    let dest = format!("/Trash/{base}");
+                    let _ = host.fs_unlink(&dest);
+                    match host.fs_rename(&resolved, &dest) {
+                        Ok(()) => (
+                            0,
+                            format!(
+                                "Moved '{resolved}' -> '{dest}' (use 'restore {base}' or 'rm -f')\n"
+                            ),
+                        ),
+                        Err(e) => (1, format!("rm: {path}: error ({e})\n")),
+                    }
                 }
+            }
+            "trash" => {
+                let _ = host.fs_mkdir("/Trash");
+                if args.first().map(String::as_str) == Some("empty") {
+                    match host.fs_readdir("/Trash") {
+                        Ok(entries) => {
+                            let mut removed = 0usize;
+                            for (name, is_dir, _) in entries {
+                                let p = format!("/Trash/{name}");
+                                if rm_path(host, &p, is_dir).is_ok() {
+                                    removed += 1;
+                                }
+                            }
+                            let _ = host.fs_sync();
+                            (0, format!("Trash emptied ({removed} item(s) permanently deleted).\n"))
+                        }
+                        Err(e) => (1, format!("trash: error ({e})\n")),
+                    }
+                } else {
+                    match host.fs_readdir("/Trash") {
+                        Ok(entries) if entries.is_empty() => (0, "Trash is empty.\n".into()),
+                        Ok(entries) => {
+                            let mut out = String::from("\x1b[1;33m/Trash contents:\x1b[0m\n");
+                            for (name, is_dir, size) in entries {
+                                let kind = if is_dir { "dir " } else { "file" };
+                                out.push_str(&format!("  {kind} {:>8}  {name}\n", size));
+                            }
+                            (0, out)
+                        }
+                        Err(e) => (1, format!("trash: error ({e})\n")),
+                    }
+                }
+            }
+            "restore" => {
+                let Some(name) = args.first() else {
+                    return (1, "usage: restore <name> [dest_path]\n".into());
+                };
+                let src = format!("/Trash/{}", name.trim_start_matches('/'));
+                let dst = if let Some(custom) = args.get(1) {
+                    self.resolve_path(custom)
+                } else {
+                    self.resolve_path(name)
+                };
+                match host.fs_rename(&src, &dst) {
+                    Ok(()) => (0, format!("Restored '{src}' -> '{dst}'\n")),
+                    Err(e) => (1, format!("restore: {name}: error ({e})\n")),
+                }
+            }
+            "tree" => {
+                let target = args.first().map(String::as_str).unwrap_or(".");
+                let resolved = self.resolve_path(target);
+                let mut out = format!("\x1b[1;36m{resolved}\x1b[0m\n");
+                let mut dirs = 0usize;
+                let mut files = 0usize;
+                render_tree(host, &resolved, "", 0, &mut out, &mut dirs, &mut files);
+                out.push_str(&format!("\n{dirs} directories, {files} files\n"));
+                (0, out)
+            }
+            "find" => {
+                let Some(pattern) = args.first() else {
+                    return (1, "usage: find <pattern> [path]\n".into());
+                };
+                let target = args.get(1).map(String::as_str).unwrap_or(".");
+                let resolved = self.resolve_path(target);
+                let mut out = String::new();
+                find_recursive(host, &resolved, pattern, 0, &mut out);
+                (0, out)
+            }
+            "du" => {
+                let target = args.first().map(String::as_str).unwrap_or(".");
+                let resolved = self.resolve_path(target);
+                let (bytes, files) = du_recursive(host, &resolved, 0);
+                (
+                    0,
+                    format!("{resolved}: {bytes} bytes ({} KiB) across {files} file(s)\n", bytes.div_ceil(1024)),
+                )
             }
             "stat" => {
                 let target = args.first().map(String::as_str).unwrap_or(".");
@@ -1154,6 +1249,124 @@ impl YomiShell {
             }
             _ => (127, format!("yomi: command not found: {cmd}\n")),
         }
+    }
+}
+
+fn rm_path(host: &mut dyn YomiHost, path: &str, recursive: bool) -> Result<(), i32> {
+    if recursive
+        && let Ok((_, _, true)) = host.fs_stat(path)
+        && let Ok(entries) = host.fs_readdir(path)
+    {
+        for (name, is_dir, _) in entries {
+            let child = if path == "/" {
+                format!("/{name}")
+            } else {
+                format!("{path}/{name}")
+            };
+            let _ = rm_path(host, &child, is_dir);
+        }
+    }
+    host.fs_unlink(path)
+}
+
+fn render_tree(
+    host: &mut dyn YomiHost,
+    path: &str,
+    prefix: &str,
+    depth: usize,
+    out: &mut String,
+    dirs: &mut usize,
+    files: &mut usize,
+) {
+    if depth >= 6 {
+        return;
+    }
+    let Ok(mut entries) = host.fs_readdir(path) else {
+        return;
+    };
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let total = entries.len();
+    for (idx, (name, is_dir, size)) in entries.into_iter().enumerate() {
+        let is_last = idx + 1 == total;
+        let branch = if is_last { "`-- " } else { "|-- " };
+        if is_dir {
+            *dirs += 1;
+            out.push_str(&format!("{prefix}{branch}\x1b[1;36m{name}/\x1b[0m\n"));
+            let child = if path == "/" {
+                format!("/{name}")
+            } else {
+                format!("{path}/{name}")
+            };
+            let next_prefix = format!("{prefix}{}", if is_last { "    " } else { "|   " });
+            render_tree(host, &child, &next_prefix, depth + 1, out, dirs, files);
+        } else {
+            *files += 1;
+            out.push_str(&format!("{prefix}{branch}{name} ({size} B)\n"));
+        }
+    }
+}
+
+fn find_recursive(
+    host: &mut dyn YomiHost,
+    path: &str,
+    pattern: &str,
+    depth: usize,
+    out: &mut String,
+) {
+    if depth >= 6 {
+        return;
+    }
+    let Ok(entries) = host.fs_readdir(path) else {
+        return;
+    };
+    for (name, is_dir, _) in entries {
+        let full = if path == "/" {
+            format!("/{name}")
+        } else {
+            format!("{path}/{name}")
+        };
+        if name.contains(pattern) {
+            out.push_str(&full);
+            if is_dir {
+                out.push('/');
+            }
+            out.push('\n');
+        }
+        if is_dir {
+            find_recursive(host, &full, pattern, depth + 1, out);
+        }
+    }
+}
+
+fn du_recursive(host: &mut dyn YomiHost, path: &str, depth: usize) -> (u64, usize) {
+    if depth >= 6 {
+        return (0, 0);
+    }
+    match host.fs_stat(path) {
+        Ok((_, size, false)) => (size, 1),
+        Ok((_, _, true)) => {
+            let mut total_b = 0u64;
+            let mut total_f = 0usize;
+            if let Ok(entries) = host.fs_readdir(path) {
+                for (name, is_dir, size) in entries {
+                    if is_dir {
+                        let child = if path == "/" {
+                            format!("/{name}")
+                        } else {
+                            format!("{path}/{name}")
+                        };
+                        let (b, f) = du_recursive(host, &child, depth + 1);
+                        total_b += b;
+                        total_f += f;
+                    } else {
+                        total_b += size;
+                        total_f += 1;
+                    }
+                }
+            }
+            (total_b, total_f)
+        }
+        Err(_) => (0, 0),
     }
 }
 
@@ -1407,5 +1620,41 @@ fi
         let cands = sh.completion_candidates(&mut host, ed.text());
         assert_eq!(ed.tab_complete(&cands), EditAction::Redraw);
         assert_eq!(ed.text(), "cat welcome.txt ");
+    }
+
+    #[test]
+    fn safe_trash_restore_tree_find_and_du_work() {
+        let mut host = MockHost::new();
+        let mut sh = YomiShell::new();
+        host.fs_mkdir("/Documents").unwrap();
+        host.fs_write_file("/Documents/doc.txt", b"hello world", false)
+            .unwrap();
+
+        let (st, tree_out) = sh.eval_line_captured(&mut host, "tree /");
+        assert_eq!(st, 0);
+        assert!(tree_out.contains("Documents/"));
+        assert!(tree_out.contains("doc.txt"));
+
+        let (_, find_out) = sh.eval_line_captured(&mut host, "find doc");
+        assert!(find_out.contains("/Documents/doc.txt"));
+
+        let (_, du_out) = sh.eval_line_captured(&mut host, "du /Documents");
+        assert!(du_out.contains("11 bytes"));
+
+        // Safe rm moves into /Trash, restore brings it back!
+        let (st_rm, _) = sh.eval_line_captured(&mut host, "rm /Documents/doc.txt");
+        assert_eq!(st_rm, 0);
+        assert!(host.fs_stat("/Trash/doc.txt").is_ok());
+
+        let (st_res, _) = sh.eval_line_captured(&mut host, "restore doc.txt /Documents/doc.txt");
+        assert_eq!(st_res, 0);
+        assert!(host.fs_stat("/Documents/doc.txt").is_ok());
+
+        // Safe rm again -> trash empty deletes permanently.
+        sh.eval_line_captured(&mut host, "rm /Documents/doc.txt");
+        let (st_emp, emp_out) = sh.eval_line_captured(&mut host, "trash empty");
+        assert_eq!(st_emp, 0);
+        assert!(emp_out.contains("1 item(s)"));
+        assert!(host.fs_stat("/Trash/doc.txt").is_err());
     }
 }

@@ -88,33 +88,57 @@ pub fn build_bunko_image(root: &Path, output: &Path, size_mb: u64) -> Result<Pat
     let mut fs = BunkoFs::format(dev, 16, 1)
         .map_err(|e| format!("failed to format BunkoFS v1 image: {e:?}"))?;
 
-    // Directory layout: `/configs`, `/home/user`, `/secret`
-    fs.mkdir(SubtreeCap::ROOT_RW, "/configs", 2)
-        .map_err(|e| format!("mkdir /configs failed: {e:?}"))?;
-    fs.mkdir(SubtreeCap::ROOT_RW, "/home", 3)
-        .map_err(|e| format!("mkdir /home failed: {e:?}"))?;
-    fs.mkdir(SubtreeCap::ROOT_RW, "/home/user", 4)
-        .map_err(|e| format!("mkdir /home/user failed: {e:?}"))?;
-    fs.mkdir(SubtreeCap::ROOT_RW, "/secret", 5)
-        .map_err(|e| format!("mkdir /secret failed: {e:?}"))?;
+    // Human-centric BunkoFS v2 layout:
+    //   /home/user/{Documents,Scripts,Trash}  (user workspace + safe Trash/null bin)
+    //   /system/configs, /configs             (system Satsu profiles)
+    //   /apps, /tmp, /secret                  (apps, temp, capability isolation test)
+    for dir in [
+        "/configs",
+        "/system",
+        "/system/configs",
+        "/apps",
+        "/tmp",
+        "/home",
+        "/home/user",
+        "/home/user/Documents",
+        "/home/user/Scripts",
+        "/home/user/Trash",
+        "/secret",
+    ] {
+        fs.mkdir(SubtreeCap::ROOT_RW, dir, 2)
+            .map_err(|e| format!("mkdir {dir} failed: {e:?}"))?;
+    }
 
-    // Populate `/configs/boot.satsu.toml` from repository `configs/boot.satsu.toml`.
+    // Populate `/configs/boot.satsu.toml` and `/system/configs/boot.satsu.toml`.
     let boot_satsu_path = root.join("configs").join("boot.satsu.toml");
     if let Ok(bytes) = fs::read(&boot_satsu_path) {
         write_file_into(&mut fs, "/configs/boot.satsu.toml", &bytes, 10)?;
+        write_file_into(&mut fs, "/system/configs/boot.satsu.toml", &bytes, 10)?;
     }
 
-    // Populate `/home/user/welcome.txt` and `/secret/vault.txt` (used by M5 capability escape test).
+    // Populate user home files, Documents, Scripts, and `/secret/vault.txt`.
     write_file_into(
         &mut fs,
         "/home/user/welcome.txt",
-        b"Welcome to Tsundoku OS BunkoFS v1 (64-bit capability-isolated storage)!\nTry 'ls', 'cat test.yomi', 'run test.yomi', or 'nodes'.\n",
+        b"Welcome to Tsundoku OS BunkoFS v2 (64-bit capability-isolated storage)!\nTry 'tree', 'sysinfo', 'top', 'date', 'dmesg', 'fude notes.txt', or 'help'.\n",
         11,
     )?;
     write_file_into(
         &mut fs,
         "/home/user/notes.txt",
         b"Tsundoku OS Notes:\n- Hon: Ring 0 graph microkernel\n- Shisho: Patchbay supervisor\n- BunkoFS: 64-bit capability filesystem\n- Yomi: Graph-native shell\n",
+        12,
+    )?;
+    write_file_into(
+        &mut fs,
+        "/home/user/Documents/guide.txt",
+        b"Tsundoku OS Quick Guide:\n- rm <file> moves files safely into /Trash (use 'trash' and 'restore <file>')\n- top shows macOS-style Activity Monitor (QoS, RAM, CPU ticks, syscalls)\n- qos <node> <rt|ui|def|bg> changes live scheduler priority\n- pause/resume <node> puts any Ring 3 node into App Nap\n",
+        12,
+    )?;
+    write_file_into(
+        &mut fs,
+        "/home/user/Scripts/demo.yomi",
+        b"# Sample Yomi script in /Scripts\necho \"System date: $(date)\"\necho \"Files in /Documents:\"\nls /Documents\n",
         12,
     )?;
     write_file_into(

@@ -212,7 +212,102 @@ impl BlockDevice for PortBlockDev {
     }
 }
 
-static mut FS_STORAGE: MaybeUninit<BunkoFs<PortBlockDev>> = MaybeUninit::uninit();
+const CACHE_SLOTS: usize = 32; // 128 KiB write-through LRU block cache inside Ring 3 bunko-fs
+
+struct CacheEntry {
+    lba: u64,
+    last_use: u64,
+    valid: bool,
+    data: [u8; BLOCK_SIZE],
+}
+
+impl CacheEntry {
+    const EMPTY: Self = Self {
+        lba: 0,
+        last_use: 0,
+        valid: false,
+        data: [0u8; BLOCK_SIZE],
+    };
+}
+
+static mut BLOCK_CACHE: [CacheEntry; CACHE_SLOTS] = [CacheEntry::EMPTY; CACHE_SLOTS];
+
+struct CachedBlockDev {
+    inner: PortBlockDev,
+    clock: u64,
+}
+
+impl CachedBlockDev {
+    fn new(inner: PortBlockDev) -> Self {
+        Self { inner, clock: 0 }
+    }
+
+    fn slots_mut() -> &'static mut [CacheEntry; CACHE_SLOTS] {
+        // SAFETY: `bunko-fs` is a single-threaded Ring 3 node and only one `CachedBlockDev` exists.
+        unsafe { &mut *core::ptr::addr_of_mut!(BLOCK_CACHE) }
+    }
+
+    fn insert(&mut self, lba: u64, buf: &[u8; BLOCK_SIZE]) {
+        self.clock = self.clock.wrapping_add(1);
+        let tick = self.clock;
+        let slots = Self::slots_mut();
+        let mut victim = 0usize;
+        let mut oldest = u64::MAX;
+        for (i, slot) in slots.iter_mut().enumerate() {
+            if slot.valid && slot.lba == lba {
+                slot.last_use = tick;
+                slot.data.copy_from_slice(buf);
+                return;
+            }
+            if !slot.valid {
+                victim = i;
+                break;
+            }
+            if slot.last_use < oldest {
+                oldest = slot.last_use;
+                victim = i;
+            }
+        }
+        let target = &mut slots[victim];
+        target.lba = lba;
+        target.last_use = tick;
+        target.valid = true;
+        target.data.copy_from_slice(buf);
+    }
+}
+
+impl BlockDevice for CachedBlockDev {
+    fn total_blocks(&self) -> u64 {
+        self.inner.total_blocks()
+    }
+
+    fn read_block(&mut self, lba: u64, buf: &mut [u8; BLOCK_SIZE]) -> Result<(), BunkoError> {
+        self.clock = self.clock.wrapping_add(1);
+        let tick = self.clock;
+        for slot in Self::slots_mut().iter_mut() {
+            if slot.valid && slot.lba == lba {
+                slot.last_use = tick;
+                buf.copy_from_slice(&slot.data);
+                return Ok(());
+            }
+        }
+        self.inner.read_block(lba, buf)?;
+        self.insert(lba, buf);
+        Ok(())
+    }
+
+    fn write_block(&mut self, lba: u64, buf: &[u8; BLOCK_SIZE]) -> Result<(), BunkoError> {
+        self.inner.write_block(lba, buf)?;
+        self.insert(lba, buf);
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<(), BunkoError> {
+        self.inner.flush()
+    }
+}
+
+static mut FS_STORAGE: MaybeUninit<BunkoFs<CachedBlockDev>> = MaybeUninit::uninit();
 
 fn push_slot_blocking(
     client: &ControlPageClient,
@@ -290,11 +385,13 @@ pub extern "C" fn _start(cp_ptr: *const ControlPage) -> ! {
     let io_page = pool.take_span(1).expect("1-page block I/O buffer");
 
     let dev_client = unsafe { ControlPageClient::from_raw(cp_ptr) }.expect("valid ControlPage");
-    let dev = PortBlockDev::new(dev_client, blk_out, blk_in, io_page).expect("blk-virtio identify");
+    let raw_dev =
+        PortBlockDev::new(dev_client, blk_out, blk_in, io_page).expect("blk-virtio identify");
+    let dev = CachedBlockDev::new(raw_dev);
     let fs_instance = BunkoFs::mount(dev).expect("mount BunkoFS v1 volume");
 
     // Store BunkoFs in static memory to keep Ring 3 stack usage tiny in debug builds.
-    let fs: &mut BunkoFs<PortBlockDev> = unsafe {
+    let fs: &mut BunkoFs<CachedBlockDev> = unsafe {
         let ptr = &raw mut FS_STORAGE;
         (*ptr).write(fs_instance);
         (*ptr).assume_init_mut()
@@ -330,10 +427,10 @@ pub extern "C" fn _start(cp_ptr: *const ControlPage) -> ! {
                 let max_bytes = (span.page_count as usize) * PAGE_SIZE;
                 let req_bytes = (meta.byte_len as usize).min(max_bytes);
 
-                let (status, out_len) = match FsRpcOp::from_u16(meta.op) {
+                let (status, out_inode, out_len) = match FsRpcOp::from_u16(meta.op) {
                     Some(FsRpcOp::Write) => {
                         if active_cap.readonly {
-                            (BunkoError::ReadOnly.to_status() as i16, 0u32)
+                            (BunkoError::ReadOnly.to_status() as i16, meta.inode_id, 0u32)
                         } else {
                             let offset = if meta.status == FsRpcPageMeta::REQ_FLAG_APPEND {
                                 fs.stat_inode(u64::from(meta.inode_id))
@@ -361,17 +458,117 @@ pub extern "C" fn _start(cp_ptr: *const ControlPage) -> ! {
                                         offset + written as u64,
                                         name,
                                     );
-                                    (0i16, written as u32)
+                                    (0i16, meta.inode_id, written as u32)
                                 }
-                                Err(e) => (e.to_status() as i16, 0u32),
+                                Err(e) => (e.to_status() as i16, meta.inode_id, 0u32),
                             }
                         }
                     }
                     Some(FsRpcOp::Read) => {
                         let dst = unsafe { &mut span.as_mut_slice()[..req_bytes] };
                         match fs.read_inode_bytes(u64::from(meta.inode_id), 0, dst) {
-                            Ok(nread) => (0i16, nread as u32),
-                            Err(e) => (e.to_status() as i16, 0u32),
+                            Ok(nread) => (0i16, meta.inode_id, nread as u32),
+                            Err(e) => (e.to_status() as i16, meta.inode_id, 0u32),
+                        }
+                    }
+                    Some(FsRpcOp::Open) => {
+                        let flags = meta.status as u8;
+                        let create = (flags & FsRpcRequest::FLAG_CREATE) != 0;
+                        let truncate = (flags & FsRpcRequest::FLAG_TRUNCATE) != 0;
+                        let path = core::str::from_utf8(unsafe { &span.as_slice()[..req_bytes] })
+                            .unwrap_or("");
+                        match fs.open(active_cap, path, create, truncate, tick_ns) {
+                            Ok((id, was_created)) => {
+                                let pbytes = path.as_bytes();
+                                let take = pbytes.len().min(last_opened_name.len());
+                                last_opened_name[..take].copy_from_slice(&pbytes[..take]);
+                                last_opened_len = take;
+                                if was_created {
+                                    emit_delta(
+                                        &client,
+                                        &mut delta_out,
+                                        FsDeltaKind::Created,
+                                        id,
+                                        0,
+                                        path,
+                                    );
+                                }
+                                let size = fs.stat_inode(id).map_or(0, |s| s.size);
+                                (0i16, id as u32, size as u32)
+                            }
+                            Err(e) => (e.to_status() as i16, 0, 0),
+                        }
+                    }
+                    Some(FsRpcOp::Stat) => {
+                        let path = core::str::from_utf8(unsafe { &span.as_slice()[..req_bytes] })
+                            .unwrap_or("");
+                        match fs.stat(active_cap, path) {
+                            Ok(st) => {
+                                unsafe {
+                                    span.as_mut_slice()[0..8]
+                                        .copy_from_slice(&st.mode_flags.to_le_bytes());
+                                }
+                                (0i16, st.inode_id as u32, st.size as u32)
+                            }
+                            Err(e) => (e.to_status() as i16, 0, 0),
+                        }
+                    }
+                    Some(FsRpcOp::Mkdir) => {
+                        let path = core::str::from_utf8(unsafe { &span.as_slice()[..req_bytes] })
+                            .unwrap_or("");
+                        match fs.mkdir(active_cap, path, tick_ns) {
+                            Ok(id) => {
+                                emit_delta(
+                                    &client,
+                                    &mut delta_out,
+                                    FsDeltaKind::Created,
+                                    id,
+                                    0,
+                                    path,
+                                );
+                                (0i16, id as u32, 0)
+                            }
+                            Err(e) => (e.to_status() as i16, 0, 0),
+                        }
+                    }
+                    Some(FsRpcOp::Unlink) => {
+                        let path = core::str::from_utf8(unsafe { &span.as_slice()[..req_bytes] })
+                            .unwrap_or("");
+                        match fs.unlink(active_cap, path, tick_ns) {
+                            Ok(id) => {
+                                emit_delta(
+                                    &client,
+                                    &mut delta_out,
+                                    FsDeltaKind::Deleted,
+                                    id,
+                                    0,
+                                    path,
+                                );
+                                (0i16, id as u32, 0)
+                            }
+                            Err(e) => (e.to_status() as i16, 0, 0),
+                        }
+                    }
+                    Some(FsRpcOp::Rename) => {
+                        let path = core::str::from_utf8(unsafe { &span.as_slice()[..req_bytes] })
+                            .unwrap_or("");
+                        if let Some((old_p, new_p)) = path.split_once(':') {
+                            match fs.rename(active_cap, old_p, new_p, tick_ns) {
+                                Ok(id) => {
+                                    emit_delta(
+                                        &client,
+                                        &mut delta_out,
+                                        FsDeltaKind::Renamed,
+                                        id,
+                                        0,
+                                        new_p,
+                                    );
+                                    (0i16, id as u32, 0)
+                                }
+                                Err(e) => (e.to_status() as i16, 0, 0),
+                            }
+                        } else {
+                            (BunkoError::InvalidPath.to_status() as i16, 0, 0)
                         }
                     }
                     Some(FsRpcOp::ReadDir) => {
@@ -408,19 +605,19 @@ pub extern "C" fn _start(cp_ptr: *const ControlPage) -> ! {
                                     dst[pos] = b'\n';
                                     pos += 1;
                                 }
-                                (0i16, pos as u32)
+                                (0i16, meta.inode_id, pos as u32)
                             }
-                            Err(e) => (e.to_status() as i16, 0u32),
+                            Err(e) => (e.to_status() as i16, meta.inode_id, 0u32),
                         }
                     }
-                    _ => (BunkoError::InvalidPath.to_status() as i16, 0u32),
+                    _ => (BunkoError::InvalidPath.to_status() as i16, meta.inode_id, 0u32),
                 };
 
                 let rmeta = FsRpcPageMeta {
                     req_id: meta.req_id,
                     op: meta.op,
                     status,
-                    inode_id: meta.inode_id,
+                    inode_id: out_inode,
                     byte_len: out_len,
                 };
                 let _ = send_pages(

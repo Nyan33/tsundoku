@@ -87,30 +87,29 @@ See [docs/ROADMAP.md](docs/ROADMAP.md) for concrete technical checklists and QEM
 | **M5** | Storage & 64-bit `BunkoFS` *(✅)* | PCI, `blk-virtio` / `blk-ram`, 64-bit `BunkoFS` (4 KiB blocks, extents, capability subtrees, `FsDelta` stream), `mkfs-bunko`. |
 | **M6** | Graph Shell `Yomi` *(✅)* | Bash-like ergonomics (history, `Tab`, variables, `*.yomi` scripts, redirections, coreutils) + native Patchbay commands (`wire`, `tap`, `swap`). |
 | **M7** | Config Editor `Fude` *(✅)* | `nano`-style console TUI editor (`^O`/`^X`/`^W`/`^K`/`^U`), UTF-8, `.satsu.toml` & `.yomi` highlighting over `BunkoFS`. |
-| **M8** | **First GUI (`Byobu` + `Sumi`)** | **M8a**: mouse/display drivers, Zero-Copy `Kami` surfaces, `Sumi` terminal. **M8b**: Leopard-inspired skeuomorphism, `Hondana` dock, configurable left/right rounded-triangle Japanese traffic-light buttons, Patchbay overlay. |
-| **M9–M11** | Networking, Linux ELF & 3D/Wine | `nic-virtio` + `smoltcp` (M9); `FOREIGN_ABI` + `LinuxPersonality` (M10); `VirtIO-GPU` Venus/Vulkan, Wayland bridge & Wine (M11). |
+| **M7.5** | Modern Kernel, macOS QoS & Watchdog *(✅ core; SMP next)* | Full-screen `Fude` + QEMU `zoom-to-fit`, CMOS RTC (`date`), `dmesg`, `RDRAND` (`rand`), 4-tier `NodeQos` + App Nap (`top`, `qos`, `pause`/`resume`, `kill`), `Shisho` auto-restart watchdog, LTO `--release`. |
+| **M7.8** | Human-Centric `BunkoFS v2` *(✅)* | 128 KiB Ring 3 LRU block cache, Zero-Copy long-path RPCs, `/home/user/{Documents,Scripts,Trash}`, safe `rm` → `/Trash`, `trash`/`restore`, `tree`, `find`, `du`, `rm -r`. |
+| **M8** | Networking & Internet (`nic-virtio` + `smoltcp`) | Ring 3 `VirtIO-Net` driver (`NET_PACKET_V1`), `#![no_std]` `smoltcp` TCP/IP stack (`DHCP`, `ICMP`, `DNS`, `TCP`), `ip`/`ping`/`dns`/`curl` before GUI. |
+| **M9** | **First GUI (`Byobu` + `Sumi`)** | **M9a**: mouse/display drivers, Zero-Copy `Kami` surfaces, `Sumi` terminal. **M9b**: Leopard-inspired skeuomorphism, `Hondana` dock, configurable left/right rounded-triangle Japanese traffic-light buttons, Patchbay overlay. |
+| **M10–M11** | Linux ELF & 3D/Wine | `FOREIGN_ABI` + `LinuxPersonality` (M10); `VirtIO-GPU` Venus/Vulkan, Wayland bridge & Wine (M11). |
 
 ---
 
-## Quick Start (Current Stage: M7)
+## Quick Start (Current Stage: M7.8)
 
 ```powershell
 # Verify installed toolchain (Rust nightly, x86_64-unknown-none, QEMU/OVMF)
 cargo xtask check-env --require-qemu
 
-# Run host unit tests for ABI, Satsu, BunkoFS v1, TUI, Fude, Yomi, and SPSC/Zero-Copy helpers
+# Run host unit tests for ABI, Satsu, BunkoFS, TUI, Fude, Yomi, and SPSC/Zero-Copy helpers
 cargo test
 
-# Generate a populated 64-bit BunkoFS v1 disk image (`target/bunko.img`)
+# Generate a populated 64-bit BunkoFS disk image (`target/bunko.img`)
 cargo xtask mkfs-bunko
 
-# Cross-compile the higher-half ELF64 kernel and all Ring 3 Patchbay nodes
-cargo xtask build-kernel
-cargo xtask build-nodes
-
-# Run headless QEMU M1–M7 self-test oracle (Ring 0, Shisho, Hot-Swap, Kagami, BunkoFS, Yomi & Fude)
+# Run headless QEMU M1–M7.8 self-test oracle (Ring 0, Shisho, Hot-Swap, Kagami, BunkoFS, Yomi, Fude, QoS & Trash)
 cargo xtask test
 
-# Boot interactively in QEMU directly into the Yomi graph shell + Fude editor over BunkoFS v1
-cargo xtask run
+# Boot interactively in QEMU directly into the Yomi graph shell + Fude editor (use --release for max speed!)
+cargo xtask run --release
 ```

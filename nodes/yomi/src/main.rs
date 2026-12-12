@@ -143,36 +143,66 @@ impl RingYomiHost {
             .map_err(|_| -1)?;
         self.fs_rpc(req).map(|_| ())
     }
+
+    /// Executes a path-bearing BunkoFS RPC, automatically falling back from inline (<=28B)
+    /// to Zero-Copy `PAGE_TRANSFER` for longer paths (e.g. cross-directory `rename` / Trash).
+    fn fs_path_op(&mut self, op: FsRpcOp, flags: u8, path: &str) -> Result<(u64, u64, u64), i32> {
+        let req_id = self.alloc_req_id();
+        if path.len() <= 28 {
+            let req = FsRpcRequest::new_path(req_id, op, flags, 0, 0, path).map_err(|_| -1)?;
+            let rep = self.fs_rpc(req)?;
+            return Ok((rep.inode_id, rep.size, rep.mode_flags));
+        }
+        let span = self.io_span.as_mut().ok_or(-11)?;
+        let cap = (span.page_count as usize) * PAGE_SIZE;
+        if path.len() > cap {
+            return Err(-1);
+        }
+        unsafe {
+            span.as_mut_slice()[..path.len()].copy_from_slice(path.as_bytes());
+        }
+        let meta = FsRpcPageMeta {
+            req_id,
+            op: op as u16,
+            status: i16::from(flags),
+            inode_id: 0,
+            byte_len: path.len() as u32,
+        };
+        let (rmeta, nbytes) = self.fs_page_xfer(meta)?;
+        let mode_flags = if op == FsRpcOp::Stat {
+            let span = self.io_span.as_ref().ok_or(-11)?;
+            let mut b8 = [0u8; 8];
+            b8.copy_from_slice(unsafe { &span.as_slice()[0..8] });
+            u64::from_le_bytes(b8)
+        } else {
+            0
+        };
+        Ok((u64::from(rmeta.inode_id), nbytes as u64, mode_flags))
+    }
 }
 
 impl YomiHost for RingYomiHost {
     fn fs_stat(&mut self, path: &str) -> Result<(u64, u64, bool), i32> {
-        let req_id = self.alloc_req_id();
-        let req =
-            FsRpcRequest::new_path(req_id, FsRpcOp::Stat, 0, 0, 0, path).map_err(|_| -1)?;
-        let rep = self.fs_rpc(req)?;
-        Ok((rep.inode_id, rep.size, (rep.mode_flags & 0xF) == 2))
+        let (inode_id, size, mode_flags) = self.fs_path_op(FsRpcOp::Stat, 0, path)?;
+        Ok((inode_id, size, (mode_flags & 0xF) == 2))
     }
 
     fn fs_read_file(&mut self, path: &str) -> Result<Vec<u8>, i32> {
-        let req_id = self.alloc_req_id();
-        let open_req =
-            FsRpcRequest::new_path(req_id, FsRpcOp::Open, 0, 0, 0, path).map_err(|_| -1)?;
-        let opened = self.fs_rpc(open_req)?;
-        if opened.size == 0 {
+        let (inode_id, size, _) = self.fs_path_op(FsRpcOp::Open, 0, path)?;
+        if size == 0 {
             return Ok(Vec::new());
         }
         let max_len = self
             .io_span
             .as_ref()
             .map_or(0, |s| (s.page_count as usize) * PAGE_SIZE);
-        let to_read = (opened.size as usize).min(max_len);
+        let to_read = (size as usize).min(max_len);
 
         let meta = FsRpcPageMeta {
             req_id: self.alloc_req_id(),
             op: FsRpcOp::Read as u16,
             status: 0,
-            inode_id: opened.inode_id as u32,
+            inode_id: inode_id as u32,
             byte_len: to_read as u32,
         };
         let (_, nread) = self.fs_page_xfer(meta)?;
@@ -187,10 +217,7 @@ impl YomiHost for RingYomiHost {
         } else {
             FsRpcRequest::FLAG_CREATE | FsRpcRequest::FLAG_TRUNCATE
         };
-        let req_id = self.alloc_req_id();
-        let open_req =
-            FsRpcRequest::new_path(req_id, FsRpcOp::Open, flags, 0, 0, path).map_err(|_| -1)?;
-        let opened = self.fs_rpc(open_req)?;
+        let (inode_id, _, _) = self.fs_path_op(FsRpcOp::Open, flags, path)?;
 
         if data.is_empty() {
             return Ok(());
@@ -211,7 +238,7 @@ impl YomiHost for RingYomiHost {
             } else {
                 0
             },
-            inode_id: opened.inode_id as u32,
+            inode_id: inode_id as u32,
             byte_len: take as u32,
         };
         self.fs_page_xfer(meta)?;
@@ -252,25 +279,16 @@ impl YomiHost for RingYomiHost {
     }
 
     fn fs_mkdir(&mut self, path: &str) -> Result<(), i32> {
-        let req_id = self.alloc_req_id();
-        let req =
-            FsRpcRequest::new_path(req_id, FsRpcOp::Mkdir, 0, 0, 0, path).map_err(|_| -1)?;
-        self.fs_rpc(req).map(|_| ())
+        self.fs_path_op(FsRpcOp::Mkdir, 0, path).map(|_| ())
     }
 
     fn fs_unlink(&mut self, path: &str) -> Result<(), i32> {
-        let req_id = self.alloc_req_id();
-        let req =
-            FsRpcRequest::new_path(req_id, FsRpcOp::Unlink, 0, 0, 0, path).map_err(|_| -1)?;
-        self.fs_rpc(req).map(|_| ())
+        self.fs_path_op(FsRpcOp::Unlink, 0, path).map(|_| ())
     }
 
     fn fs_rename(&mut self, old_path: &str, new_path: &str) -> Result<(), i32> {
         let combined = format!("{old_path}:{new_path}");
-        let req_id = self.alloc_req_id();
-        let req = FsRpcRequest::new_path(req_id, FsRpcOp::Rename, 0, 0, 0, &combined)
-            .map_err(|_| -1)?;
-        self.fs_rpc(req).map(|_| ())
+        self.fs_path_op(FsRpcOp::Rename, 0, &combined).map(|_| ())
     }
 
     fn fs_sync(&mut self) -> Result<(), i32> {
@@ -506,6 +524,20 @@ pub extern "C" fn _start(cp_ptr: *const ControlPage) -> ! {
             let (st_q, out_q) = shell.eval_line_captured(&mut host, "qos bunko-fs interactive");
             let (st_dt, out_dt) = shell.eval_line_captured(&mut host, "date");
             let (st_dm, out_dm) = shell.eval_line_captured(&mut host, "dmesg");
+            // M7.8 live BunkoFS v2 checks BEFORE `rand` (command #10) so Shisho doesn't tear down early!
+            let (st_tr, out_tr) = shell.eval_line_captured(&mut host, "tree /");
+            let (st_fn, out_fn) = shell.eval_line_captured(&mut host, "find guide /");
+            let (st_du, out_du) = shell.eval_line_captured(&mut host, "du /");
+            let _ = shell.eval_line_captured(&mut host, "echo keep > /demo/trash_test.txt");
+            let (st_rm, _) = shell.eval_line_captured(&mut host, "rm /demo/trash_test.txt");
+            let (st_tl, out_tl) = shell.eval_line_captured(&mut host, "trash");
+            let (st_rs, _) = shell.eval_line_captured(
+                &mut host,
+                "restore trash_test.txt /demo/trash_test.txt",
+            );
+            let (st_ct, out_ct) =
+                shell.eval_line_captured(&mut host, "cat /demo/trash_test.txt");
+            let _ = shell.eval_line_captured(&mut host, "rm -f /demo/trash_test.txt");
             let (st_rn, out_rn) = shell.eval_line_captured(&mut host, "rand");
             if st_n == 0
                 && out_n.contains("bunko-fs")
@@ -529,6 +561,19 @@ pub extern "C" fn _start(cp_ptr: *const ControlPage) -> ! {
                 && (out_dm.contains("[HON]") || out_dm.contains("[MM]") || out_dm.contains("[TEST]"))
                 && st_rn == 0
                 && out_rn.starts_with("0x")
+                && st_tr == 0
+                && out_tr.contains("Documents/")
+                && out_tr.contains("Trash/")
+                && st_fn == 0
+                && out_fn.contains("/Documents/guide.txt")
+                && st_du == 0
+                && out_du.contains("KiB")
+                && st_rm == 0
+                && st_tl == 0
+                && out_tl.contains("trash_test.txt")
+                && st_rs == 0
+                && st_ct == 0
+                && out_ct.trim() == "keep"
             {
                 sys_debug_log("M6_YOMI_PATCHBAY_OK");
             }
@@ -550,10 +595,10 @@ pub extern "C" fn _start(cp_ptr: *const ControlPage) -> ! {
 
     host.write_stdout(
         "\x1b[2J\x1b[H\
-         \x1b[1;36m============================================================\x1b[0m\n\
-         \x1b[1;33m  Tsundoku OS 64-bit | Yomi Shell (M6) + Fude (M7) + BunkoFS\x1b[0m\n\
-         \x1b[1;36m============================================================\x1b[0m\n\
-         Try \x1b[1;32msysinfo\x1b[0m, \x1b[1;32mfree\x1b[0m, \x1b[1;32mdf\x1b[0m, \x1b[1;32mlspci\x1b[0m, \x1b[1;32mfude notes.txt\x1b[0m, \x1b[1;32mnodes\x1b[0m, or \x1b[1;32mhelp\x1b[0m.\n\n",
+         \x1b[1;36m==================================================================\x1b[0m\n\
+         \x1b[1;33m  Tsundoku OS 64-bit | Yomi + Fude + BunkoFS v2 + Activity Monitor\x1b[0m\n\
+         \x1b[1;36m==================================================================\x1b[0m\n\
+         Try \x1b[1;32msysinfo\x1b[0m, \x1b[1;32mtop\x1b[0m, \x1b[1;32mtree\x1b[0m, \x1b[1;32mtrash\x1b[0m, \x1b[1;32mfude Documents/guide.txt\x1b[0m, \x1b[1;32mdate\x1b[0m, or \x1b[1;32mhelp\x1b[0m.\n\n",
     );
 
     let mut editor = LineEditor::new();
