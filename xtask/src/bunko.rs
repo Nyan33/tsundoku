@@ -108,14 +108,26 @@ pub fn build_bunko_image(root: &Path, output: &Path, size_mb: u64) -> Result<Pat
     write_file_into(
         &mut fs,
         "/home/user/welcome.txt",
-        b"Welcome to Tsundoku OS BunkoFS v1 (64-bit capability-isolated storage)!\n",
+        b"Welcome to Tsundoku OS BunkoFS v1 (64-bit capability-isolated storage)!\nTry 'ls', 'cat test.yomi', 'run test.yomi', or 'nodes'.\n",
         11,
+    )?;
+    write_file_into(
+        &mut fs,
+        "/home/user/notes.txt",
+        b"Tsundoku OS Notes:\n- Hon: Ring 0 graph microkernel\n- Shisho: Patchbay supervisor\n- BunkoFS: 64-bit capability filesystem\n- Yomi: Graph-native shell\n",
+        12,
+    )?;
+    write_file_into(
+        &mut fs,
+        "/home/user/test.yomi",
+        b"# Yomi M6 automated verification script\nmkdir demo\nNAME=tsundoku\necho \"hello $NAME\" > demo/hello.txt\necho \"second line\" >> demo/hello.txt\ncat demo/hello.txt | grep tsundoku\n",
+        13,
     )?;
     write_file_into(
         &mut fs,
         "/secret/vault.txt",
         b"TOP_SECRET_OUTSIDE_USER_SUBTREE\n",
-        12,
+        14,
     )?;
 
     fs.sync()

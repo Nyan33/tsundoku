@@ -335,8 +335,19 @@ pub extern "C" fn _start(cp_ptr: *const ControlPage) -> ! {
                         if active_cap.readonly {
                             (BunkoError::ReadOnly.to_status() as i16, 0u32)
                         } else {
+                            let offset = if meta.status == FsRpcPageMeta::REQ_FLAG_APPEND {
+                                fs.stat_inode(u64::from(meta.inode_id))
+                                    .map_or(0, |s| s.size)
+                            } else {
+                                0
+                            };
                             let data = unsafe { &span.as_slice()[..req_bytes] };
-                            match fs.write_inode_bytes(u64::from(meta.inode_id), 0, data, tick_ns) {
+                            match fs.write_inode_bytes(
+                                u64::from(meta.inode_id),
+                                offset,
+                                data,
+                                tick_ns,
+                            ) {
                                 Ok(written) => {
                                     let name = core::str::from_utf8(
                                         &last_opened_name[..last_opened_len],
@@ -347,7 +358,7 @@ pub extern "C" fn _start(cp_ptr: *const ControlPage) -> ! {
                                         &mut delta_out,
                                         FsDeltaKind::Modified,
                                         u64::from(meta.inode_id),
-                                        written as u64,
+                                        offset + written as u64,
                                         name,
                                     );
                                     (0i16, written as u32)
@@ -360,6 +371,45 @@ pub extern "C" fn _start(cp_ptr: *const ControlPage) -> ! {
                         let dst = unsafe { &mut span.as_mut_slice()[..req_bytes] };
                         match fs.read_inode_bytes(u64::from(meta.inode_id), 0, dst) {
                             Ok(nread) => (0i16, nread as u32),
+                            Err(e) => (e.to_status() as i16, 0u32),
+                        }
+                    }
+                    Some(FsRpcOp::ReadDir) => {
+                        let target_id = if meta.inode_id == 0 {
+                            active_cap.root_inode
+                        } else {
+                            u64::from(meta.inode_id)
+                        };
+                        let mut entries = [DirEntry::ZEROED; 32];
+                        match fs.readdir_inode(target_id, &mut entries) {
+                            Ok(count) => {
+                                let dst = unsafe { span.as_mut_slice() };
+                                let mut pos = 0usize;
+                                for entry in &entries[..count] {
+                                    let kind_ch = if entry.kind == 2 { b'd' } else { b'f' };
+                                    let size = fs.stat_inode(entry.inode_id).map_or(0, |s| s.size);
+                                    let name = &entry.name[..entry.name_len as usize];
+                                    // Format: "<d|f>\t<size>\t<name>\n"
+                                    let mut num_buf = [0u8; 20];
+                                    let num_slice = format_u64_dec(size, &mut num_buf);
+                                    let need = 2 + num_slice.len() + 1 + name.len() + 1;
+                                    if pos + need > dst.len() {
+                                        break;
+                                    }
+                                    dst[pos] = kind_ch;
+                                    dst[pos + 1] = b'\t';
+                                    pos += 2;
+                                    dst[pos..pos + num_slice.len()].copy_from_slice(num_slice);
+                                    pos += num_slice.len();
+                                    dst[pos] = b'\t';
+                                    pos += 1;
+                                    dst[pos..pos + name.len()].copy_from_slice(name);
+                                    pos += name.len();
+                                    dst[pos] = b'\n';
+                                    pos += 1;
+                                }
+                                (0i16, pos as u32)
+                            }
                             Err(e) => (e.to_status() as i16, 0u32),
                         }
                     }
@@ -489,6 +539,20 @@ pub extern "C" fn _start(cp_ptr: *const ControlPage) -> ! {
 
         let _ = node_loop.wait_or_poll(&client, wait_mask, u64::MAX, || rpc_in.available() > 0);
     }
+}
+
+fn format_u64_dec(mut val: u64, buf: &mut [u8; 20]) -> &[u8] {
+    if val == 0 {
+        buf[19] = b'0';
+        return &buf[19..20];
+    }
+    let mut i = 20usize;
+    while val > 0 && i > 0 {
+        i -= 1;
+        buf[i] = b'0' + (val % 10) as u8;
+        val /= 10;
+    }
+    &buf[i..20]
 }
 
 #[panic_handler]

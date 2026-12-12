@@ -460,6 +460,12 @@ fn execute_shisho_cmd(req_seq: u32, cmd: &ShishoControlCmd) -> ShishoControlRepl
             let alive = u64::from(sched::is_node_alive(NodeId(cmd.arg0)));
             ok_reply(req_seq, alive, 0)
         }
+        ControlOp::Shutdown => {
+            crate::klog!("HON", "Shutdown requested by Shisho; powering off.");
+            crate::arch::current::debug_exit::exit_qemu(
+                crate::arch::current::debug_exit::QemuExitCode::Success,
+            );
+        }
     }
 }
 

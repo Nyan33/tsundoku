@@ -601,7 +601,16 @@ impl<D: BlockDevice> BunkoFs<D> {
         out: &mut [DirEntry],
     ) -> Result<usize, BunkoError> {
         let id = self.resolve_path(cap, path)?;
-        let inode = self.read_inode(id)?;
+        self.readdir_inode(id, out)
+    }
+
+    /// Lists directory entries for a specific directory `inode_id` into `out`.
+    pub fn readdir_inode(
+        &mut self,
+        inode_id: u64,
+        out: &mut [DirEntry],
+    ) -> Result<usize, BunkoError> {
+        let inode = self.read_inode(inode_id)?;
         if !inode.is_dir() {
             return Err(BunkoError::NotADirectory);
         }

@@ -34,6 +34,7 @@ unsafe fn inb(port: u16) -> u8 {
 fn decode_set1(code: u8, shift: bool, caps: bool) -> u32 {
     let upper = shift ^ caps;
     let ch = match code {
+        0x01 => '\x1B',
         0x02 => if shift { '!' } else { '1' },
         0x03 => if shift { '@' } else { '2' },
         0x04 => if shift { '#' } else { '3' },
@@ -156,11 +157,15 @@ pub extern "C" fn _start(cp_ptr: *const ControlPage) -> ! {
                 _ => {}
             }
 
-            let codepoint = decode_set1(
-                base,
-                mods.contains(KeyModifiers::SHIFT),
-                mods.contains(KeyModifiers::CAPS_LOCK),
-            );
+            let codepoint = if ev_mods.contains(KeyModifiers::EXTENDED) {
+                0
+            } else {
+                decode_set1(
+                    base,
+                    mods.contains(KeyModifiers::SHIFT),
+                    mods.contains(KeyModifiers::CAPS_LOCK),
+                )
+            };
             let key_ev = KeyEventPayload {
                 scancode: u16::from(base),
                 modifiers: ev_mods,

@@ -27,6 +27,33 @@ const FG_COLOR: u32 = 0x00F2_ECE1;
 const CURSOR_COLOR: u32 = 0x0000_A59B;
 const UAM_MAGIC_TAG: u64 = 0x5453_554E_444F_4B55;
 
+/// Warm Japanese-ink inspired 16-color ANSI SGR palette.
+const ANSI_PALETTE: [u32; 16] = [
+    0x0014_1E2B, // 0 black
+    0x00D9_534F, // 1 red
+    0x0066_BB6A, // 2 green
+    0x00E6_B450, // 3 yellow
+    0x005C_9CE6, // 4 blue
+    0x00B3_88EB, // 5 magenta
+    0x004D_D0E1, // 6 cyan
+    0x00E6_E1D5, // 7 white
+    0x005A_6B7C, // 8 bright black (gray)
+    0x00FF_7B72, // 9 bright red
+    0x008A_E68E, // 10 bright green
+    0x00FF_D573, // 11 bright yellow
+    0x0082_B8FF, // 12 bright blue
+    0x00D2_A8FF, // 13 bright magenta
+    0x0076_E4F7, // 14 bright cyan
+    0x00FF_FBF2, // 15 bright white
+];
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum AnsiState {
+    Normal,
+    Esc,
+    Csi,
+}
+
 fn fnv1a_32(data: &[u8]) -> u32 {
     let mut hash: u32 = 0x811C_9DC5;
     for &b in data {
@@ -42,6 +69,15 @@ struct FbConsole {
     row: u32,
     cols: u32,
     rows: u32,
+    fg: u32,
+    bg: u32,
+    bold: bool,
+    reverse: bool,
+    ansi_state: AnsiState,
+    csi_params: [u16; 4],
+    csi_count: usize,
+    csi_cur: u16,
+    csi_has_digit: bool,
     line_buf: [u8; 64],
     line_len: usize,
 }
@@ -62,6 +98,15 @@ impl FbConsole {
             row: 0,
             cols,
             rows,
+            fg: FG_COLOR,
+            bg: BG_COLOR,
+            bold: false,
+            reverse: false,
+            ansi_state: AnsiState::Normal,
+            csi_params: [0; 4],
+            csi_count: 0,
+            csi_cur: 0,
+            csi_has_digit: false,
             line_buf: [0u8; 64],
             line_len: 0,
         };
@@ -188,32 +233,199 @@ impl FbConsole {
         }
     }
 
-    fn write_bytes(&mut self, data: &[u8]) {
-        self.draw_cursor(false);
-        for &b in data {
-            match b {
-                b'\n' => self.newline(),
-                b'\x08' => {
-                    if self.col > 0 {
-                        self.col -= 1;
-                        self.draw_glyph(self.col, self.row, b' ', FG_COLOR, BG_COLOR);
-                    }
-                    if self.line_len > 0 {
-                        self.line_len -= 1;
-                    }
+    #[inline]
+    fn effective_colors(&self) -> (u32, u32) {
+        if self.reverse {
+            (self.bg, self.fg)
+        } else {
+            (self.fg, self.bg)
+        }
+    }
+
+    fn erase_to_eol(&self) {
+        for c in self.col..self.cols {
+            self.draw_glyph(c, self.row, b' ', self.fg, BG_COLOR);
+        }
+    }
+
+    fn erase_entire_line(&self) {
+        for c in 0..self.cols {
+            self.draw_glyph(c, self.row, b' ', self.fg, BG_COLOR);
+        }
+    }
+
+    fn apply_sgr(&mut self) {
+        let count = if self.csi_count == 0 { 1 } else { self.csi_count };
+        for i in 0..count {
+            let p = if self.csi_count == 0 {
+                0
+            } else {
+                self.csi_params[i]
+            };
+            match p {
+                0 => {
+                    self.fg = FG_COLOR;
+                    self.bg = BG_COLOR;
+                    self.bold = false;
+                    self.reverse = false;
                 }
-                0x20..=0x7E => {
-                    if self.line_len < self.line_buf.len() {
-                        self.line_buf[self.line_len] = b;
-                        self.line_len += 1;
-                    }
-                    self.draw_glyph(self.col, self.row, b, FG_COLOR, BG_COLOR);
-                    self.col += 1;
-                    if self.col >= self.cols {
-                        self.newline();
+                1 => self.bold = true,
+                22 => self.bold = false,
+                7 => self.reverse = true,
+                27 => self.reverse = false,
+                30..=37 => {
+                    let idx = (p - 30) as usize + if self.bold { 8 } else { 0 };
+                    self.fg = ANSI_PALETTE[idx];
+                }
+                39 => self.fg = FG_COLOR,
+                40..=47 => self.bg = ANSI_PALETTE[(p - 40) as usize],
+                49 => self.bg = BG_COLOR,
+                90..=97 => self.fg = ANSI_PALETTE[8 + (p - 90) as usize],
+                100..=107 => self.bg = ANSI_PALETTE[8 + (p - 100) as usize],
+                _ => {}
+            }
+        }
+    }
+
+    fn dispatch_csi(&mut self, final_byte: u8) {
+        if self.csi_has_digit && self.csi_count < self.csi_params.len() {
+            self.csi_params[self.csi_count] = self.csi_cur;
+            self.csi_count += 1;
+        }
+        let p0 = if self.csi_count > 0 {
+            self.csi_params[0]
+        } else {
+            0
+        };
+        let p1 = if self.csi_count > 1 {
+            self.csi_params[1]
+        } else {
+            0
+        };
+
+        match final_byte {
+            b'm' => self.apply_sgr(),
+            b'H' | b'f' => {
+                let r = if p0 == 0 { 0 } else { u32::from(p0 - 1) };
+                let c = if p1 == 0 { 0 } else { u32::from(p1 - 1) };
+                self.row = r.min(self.rows.saturating_sub(1));
+                self.col = c.min(self.cols.saturating_sub(1));
+            }
+            b'A' => {
+                let n = u32::from(p0.max(1));
+                self.row = self.row.saturating_sub(n);
+            }
+            b'B' => {
+                let n = u32::from(p0.max(1));
+                self.row = (self.row + n).min(self.rows.saturating_sub(1));
+            }
+            b'C' => {
+                let n = u32::from(p0.max(1));
+                self.col = (self.col + n).min(self.cols.saturating_sub(1));
+            }
+            b'D' => {
+                let n = u32::from(p0.max(1));
+                self.col = self.col.saturating_sub(n);
+            }
+            b'G' => {
+                let c = if p0 == 0 { 0 } else { u32::from(p0 - 1) };
+                self.col = c.min(self.cols.saturating_sub(1));
+            }
+            b'J' => match p0 {
+                2 => self.clear(),
+                0 => {
+                    self.erase_to_eol();
+                    for r in (self.row + 1)..self.rows {
+                        for c in 0..self.cols {
+                            self.draw_glyph(c, r, b' ', self.fg, BG_COLOR);
+                        }
                     }
                 }
                 _ => {}
+            },
+            b'K' => match p0 {
+                0 => self.erase_to_eol(),
+                2 => self.erase_entire_line(),
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+
+    fn write_bytes(&mut self, data: &[u8]) {
+        self.draw_cursor(false);
+        for &b in data {
+            match self.ansi_state {
+                AnsiState::Esc => {
+                    if b == b'[' {
+                        self.ansi_state = AnsiState::Csi;
+                        self.csi_params = [0; 4];
+                        self.csi_count = 0;
+                        self.csi_cur = 0;
+                        self.csi_has_digit = false;
+                    } else {
+                        self.ansi_state = AnsiState::Normal;
+                    }
+                }
+                AnsiState::Csi => match b {
+                    b'0'..=b'9' => {
+                        self.csi_cur = self
+                            .csi_cur
+                            .saturating_mul(10)
+                            .saturating_add(u16::from(b - b'0'));
+                        self.csi_has_digit = true;
+                    }
+                    b';' => {
+                        if self.csi_count < self.csi_params.len() {
+                            self.csi_params[self.csi_count] = self.csi_cur;
+                            self.csi_count += 1;
+                        }
+                        self.csi_cur = 0;
+                        self.csi_has_digit = false;
+                    }
+                    b'?' => {}
+                    0x40..=0x7E => {
+                        self.dispatch_csi(b);
+                        self.ansi_state = AnsiState::Normal;
+                    }
+                    _ => self.ansi_state = AnsiState::Normal,
+                },
+                AnsiState::Normal => match b {
+                    0x1B => self.ansi_state = AnsiState::Esc,
+                    b'\r' => self.col = 0,
+                    b'\n' => self.newline(),
+                    b'\t' => {
+                        let next = ((self.col / 4) + 1) * 4;
+                        let target = next.min(self.cols.saturating_sub(1));
+                        let (fg, bg) = self.effective_colors();
+                        while self.col < target {
+                            self.draw_glyph(self.col, self.row, b' ', fg, bg);
+                            self.col += 1;
+                        }
+                    }
+                    b'\x08' => {
+                        if self.col > 0 {
+                            self.col -= 1;
+                            self.draw_glyph(self.col, self.row, b' ', self.fg, BG_COLOR);
+                        }
+                        if self.line_len > 0 {
+                            self.line_len -= 1;
+                        }
+                    }
+                    0x20..=0x7E => {
+                        if self.line_len < self.line_buf.len() {
+                            self.line_buf[self.line_len] = b;
+                            self.line_len += 1;
+                        }
+                        let (fg, bg) = self.effective_colors();
+                        self.draw_glyph(self.col, self.row, b, fg, bg);
+                        self.col += 1;
+                        if self.col >= self.cols {
+                            self.newline();
+                        }
+                    }
+                    _ => {}
+                },
             }
         }
         self.draw_cursor(true);
@@ -224,8 +436,8 @@ impl FbConsole {
 pub extern "C" fn _start(cp_ptr: *const ControlPage) -> ! {
     let client = unsafe { ControlPageClient::from_raw(cp_ptr) }.expect("valid ControlPage");
     let mut text_in = client.wait_open_reader(0);
-    let mut banner_in = Some(client.wait_open_reader(1));
-    let mut banner_return_out = Some(client.wait_open_writer(2));
+    let mut banner_in = client.open_reader(1);
+    let mut banner_return_out = client.open_writer(2);
     let mut uam_in = client.open_reader(3);
 
     let mut console = FbConsole::new(client.framebuffer());
@@ -249,6 +461,12 @@ pub extern "C" fn _start(cp_ptr: *const ControlPage) -> ! {
         }
 
         // Zero-Copy 64 KiB banner receive + blit + ping-pong ownership return to `router-demo`.
+        if banner_in.is_none() {
+            banner_in = client.open_reader(1);
+        }
+        if banner_return_out.is_none() {
+            banner_return_out = client.open_writer(2);
+        }
         if let Some(bin) = banner_in.as_mut() {
             while let Ok((span, desc)) = recv_pages(bin) {
                 let meta = BannerFrameMeta::from_bytes(&desc.inline_meta);

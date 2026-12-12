@@ -163,6 +163,7 @@ pub mod schema {
     pub const NET_PACKET_V1: SchemaId = SchemaId::from_name("tsundoku.net.packet.v1");
     pub const FOREIGN_SYSCALL_V1: SchemaId = SchemaId::from_name("tsundoku.compat.syscall.v1");
     pub const CONTROL_V1: SchemaId = SchemaId::from_name("tsundoku.control.v1");
+    pub const SHISHO_SHELL_V1: SchemaId = SchemaId::from_name("tsundoku.shisho.shell.v1");
 }
 
 /// Negative error codes returned by `sys_sync` (encoded as `-(err as i64)`).
@@ -839,6 +840,7 @@ pub enum ControlOp {
     SetPortState = 5,
     RewirePort = 6,
     QueryNodeStatus = 7,
+    Shutdown = 8,
 }
 
 impl ControlOp {
@@ -851,6 +853,7 @@ impl ControlOp {
             5 => Some(Self::SetPortState),
             6 => Some(Self::RewirePort),
             7 => Some(Self::QueryNodeStatus),
+            8 => Some(Self::Shutdown),
             _ => None,
         }
     }
@@ -1411,6 +1414,9 @@ pub struct FsRpcPageMeta {
 }
 
 impl FsRpcPageMeta {
+    /// Flag placed in `status` on a `Write` request to append at EOF instead of writing at offset 0.
+    pub const REQ_FLAG_APPEND: i16 = 1;
+
     pub fn to_bytes(&self) -> [u8; 16] {
         let mut out = [0u8; 16];
         out[0..4].copy_from_slice(&self.req_id.to_le_bytes());
@@ -1664,6 +1670,17 @@ impl ShishoControlCmd {
             flags: 0,
             arg_u32: 0,
             arg0: node_id.0,
+            arg1: 0,
+            name: [0; 24],
+        }
+    }
+
+    pub const fn shutdown() -> Self {
+        Self {
+            op: ControlOp::Shutdown as u16,
+            flags: 0,
+            arg_u32: 0,
+            arg0: 0,
             arg1: 0,
             name: [0; 24],
         }
