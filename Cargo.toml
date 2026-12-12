@@ -5,6 +5,8 @@ members = [
     "crates/tsundoku-satsu",
     "crates/tsundoku-node",
     "crates/tsundoku-kernel",
+    "nodes/shisho",
+    "nodes/kagami",
     "nodes/kbd-ps2",
     "nodes/router-demo",
     "nodes/fb-console",

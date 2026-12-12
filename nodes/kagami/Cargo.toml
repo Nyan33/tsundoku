@@ -1,0 +1,10 @@
+[package]
+name = "kagami"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Kagami (Mirror): Ring 3 Wiretap/Tee inspector and deterministic replay node"
+
+[dependencies]
+tsundoku-node.workspace = true

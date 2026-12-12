@@ -14,8 +14,10 @@ const TARGET_TRIPLE: &str = "x86_64-unknown-none";
 const QEMU_TEST_TIMEOUT: Duration = Duration::from_secs(30);
 const QEMU_EXIT_SUCCESS_CODE: i32 = 33; // (0x10 << 1) | 1
 
-const CORE_NODES: &[&str] = &["kbd-ps2", "router-demo", "fb-console"];
+const CORE_NODES: &[&str] = &["shisho", "kagami", "kbd-ps2", "router-demo", "fb-console"];
 const TEST_NODES: &[&str] = &[
+    "shisho",
+    "kagami",
     "kbd-ps2",
     "router-demo",
     "fb-console",
@@ -29,11 +31,14 @@ const REQUIRED_TEST_MARKERS: &[&str] = &[
     "[TEST] PASS: idt_bp",
     "[TEST] PASS: heap_alloc",
     "[TEST] PASS: apic_timer",
+    "[TEST] PASS: m4_shisho_boot_satsu",
     "[TEST] PASS: m2_sys_sync_timeout",
     "[TEST] PASS: m2_ioport_isolation",
     "[TEST] PASS: m3_zerocopy_pingpong",
     "[TEST] PASS: m3_use_after_move_pf",
     "[TEST] PASS: m2_ring3_pipeline",
+    "[TEST] PASS: m4_hotswap_5phase",
+    "[TEST] PASS: m4_kagami_wiretap_replay",
     "[TEST] ALL PASSED",
 ];
 
@@ -71,7 +76,7 @@ fn print_usage() {
          \tcargo xtask build-kernel [--release] [--features ...] Build tsundoku-kernel ELF64 for {TARGET_TRIPLE}\n\
          \tcargo xtask build-nodes [--release]                   Build Ring 3 Patchbay node ELF64 binaries\n\
          \tcargo xtask run [--release]                           Boot Hon + Ring 3 nodes in QEMU (UEFI/Limine)\n\
-         \tcargo xtask test [--release]                          Run headless QEMU M1+M2 self-test oracle"
+         \tcargo xtask test [--release]                          Run headless QEMU M1–M4 self-test oracle"
     );
 }
 
@@ -355,13 +360,19 @@ fn cmd_run(args: &[String]) -> ExitCode {
         }
     };
 
-    let nodes = match build_user_nodes(CORE_NODES, release) {
+    let mut modules = match build_user_nodes(CORE_NODES, release) {
         Ok(n) => n,
         Err(msg) => {
             eprintln!("[FAIL] {msg}");
             return ExitCode::FAILURE;
         }
     };
+    let boot_satsu = root.join("configs").join("boot.satsu.toml");
+    if !boot_satsu.exists() {
+        eprintln!("[FAIL] Missing Satsu boot profile: {}", boot_satsu.display());
+        return ExitCode::FAILURE;
+    }
+    modules.push(("boot.satsu.toml", boot_satsu));
 
     let limine_efi = match limine_fetch::ensure_limine_uefi(&root) {
         Ok(p) => p,
@@ -371,7 +382,7 @@ fn cmd_run(args: &[String]) -> ExitCode {
         }
     };
 
-    let esp_dir = match esp::stage_esp(&root, &kernel_path, &limine_efi, &nodes) {
+    let esp_dir = match esp::stage_esp(&root, &kernel_path, &limine_efi, &modules) {
         Ok(p) => p,
         Err(msg) => {
             eprintln!("[FAIL] {msg}");
@@ -403,13 +414,19 @@ fn cmd_test(args: &[String]) -> ExitCode {
         }
     };
 
-    let nodes = match build_user_nodes(TEST_NODES, release) {
+    let mut modules = match build_user_nodes(TEST_NODES, release) {
         Ok(n) => n,
         Err(msg) => {
             eprintln!("[FAIL] {msg}");
             return ExitCode::FAILURE;
         }
     };
+    let boot_satsu = root.join("configs").join("boot.satsu.toml");
+    if !boot_satsu.exists() {
+        eprintln!("[FAIL] Missing Satsu boot profile: {}", boot_satsu.display());
+        return ExitCode::FAILURE;
+    }
+    modules.push(("boot.satsu.toml", boot_satsu));
 
     let limine_efi = match limine_fetch::ensure_limine_uefi(&root) {
         Ok(p) => p,
@@ -419,7 +436,7 @@ fn cmd_test(args: &[String]) -> ExitCode {
         }
     };
 
-    let esp_dir = match esp::stage_esp(&root, &kernel_path, &limine_efi, &nodes) {
+    let esp_dir = match esp::stage_esp(&root, &kernel_path, &limine_efi, &modules) {
         Ok(p) => p,
         Err(msg) => {
             eprintln!("[FAIL] {msg}");
@@ -427,7 +444,7 @@ fn cmd_test(args: &[String]) -> ExitCode {
         }
     };
 
-    println!("[INFO] Running headless QEMU M1–M3 self-test oracle (timeout 30s)...");
+    println!("[INFO] Running headless QEMU M1–M4 self-test oracle (timeout 30s)...");
     let outcome = match run_qemu(&root, &esp_dir, QemuMode::Test, QEMU_TEST_TIMEOUT) {
         Ok(o) => o,
         Err(msg) => {
@@ -477,7 +494,7 @@ fn cmd_test(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    println!("[OK] QEMU oracle verified all M1–M3 Ring 0 & Ring 3 Zero-Copy self-tests!");
+    println!("[OK] QEMU oracle verified all M1–M4 Ring 0, Ring 3 Zero-Copy & Shisho/Kagami self-tests!");
     ExitCode::SUCCESS
 }
 

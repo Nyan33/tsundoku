@@ -2,6 +2,7 @@
 
 use alloc::boxed::Box;
 use alloc::string::String;
+use alloc::vec;
 use alloc::vec::Vec;
 use core::arch::naked_asm;
 use core::ptr;
@@ -22,7 +23,7 @@ use crate::loader::elf;
 use crate::mm::pmm;
 use crate::mm::vmm::{self, AddressSpace};
 
-const KERNEL_STACK_SIZE: usize = 16 * 1024; // 16 KiB per-task Ring 0 stack
+const KERNEL_STACK_SIZE: usize = 64 * 1024; // 64 KiB per-task Ring 0 stack
 const QUANTUM_TICKS: u64 = 2; // 20 ms round-robin time slice at 100 Hz
 
 #[repr(C, align(16))]
@@ -61,7 +62,7 @@ struct Task {
     state: TaskState,
     address_space: Option<AddressSpace>,
     #[allow(dead_code)]
-    kernel_stack: Option<Box<[u8; KERNEL_STACK_SIZE]>>,
+    kernel_stack: Option<Box<[u8]>>,
     kernel_stack_top: u64,
     saved_rsp: u64,
     fxsave: Box<FxSaveArea>,
@@ -178,7 +179,7 @@ pub fn spawn_user_node(
         space.map_user_page(va, frame, arena_flags)?;
     }
 
-    let mut kstack = Box::new([0u8; KERNEL_STACK_SIZE]);
+    let mut kstack = vec![0u8; KERNEL_STACK_SIZE].into_boxed_slice();
     let kstack_top = ((kstack.as_mut_ptr() as u64) + KERNEL_STACK_SIZE as u64) & !0xF;
     let sel = gdt::selectors();
 

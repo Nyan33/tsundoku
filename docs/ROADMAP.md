@@ -59,7 +59,7 @@ flowchart TD
     M1["M1: QEMU-оракул, HAL, PMM/VMM и Heap (Выполнено)"]
     M2["M2: Ring 3, sys_sync, PortRing и 3-узловой прототип (Выполнено)"]
     M3["M3: Move-семантика в MMU — Zero-Copy Page Transfer (Выполнено)"]
-    M4["M4: Библиотекарь Shisho, Satsu-профили, Hot-Swap и Kagami"]
+    M4["M4: Библиотекарь Shisho, Satsu-профили, Hot-Swap и Kagami (Выполнено)"]
     M5["M5: PCI, blk-virtio и базовая 64-битная ФС BunkoFS"]
     M6["M6: Графовый bash-подобный шелл Yomi"]
     M7["M7: Редактор конфигов Fude (в стиле nano)"]
@@ -171,7 +171,7 @@ flowchart TD
 
 ---
 
-### Этап M4 — Библиотекарь `Shisho`: Capabilities, профили `Satsu`, Hot-Swap и `Kagami`
+### Этап M4 — Библиотекарь `Shisho`: Capabilities, профили `Satsu`, Hot-Swap и `Kagami` *(Выполнено ✅)*
 
 - **Цель**: убрать временную жёсткую топологию загрузки из ядра в userspace-супервизор **`Shisho`** (библиотекарь графа), ввести декларативные конфиги **`Satsu`**, 5-фазную горячую замену узлов и инспектор трафика **`Kagami`**.
 - **Крейты и модули**:

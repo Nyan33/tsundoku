@@ -29,13 +29,18 @@ tsundoku/
 │   ├── ROADMAP.md             # Detailed 64-bit roadmap (M0 → M8 first GUI + M9–M11)
 │   ├── TECH_STACK.md          # Language, bootloader, build, and QEMU oracle choices
 │   └── DEV_SETUP.md           # Environment setup, toolchain, and QEMU/OVMF verification
+├── configs/
+│   └── boot.satsu.toml        # Satsu declarative Patchbay boot topology profile
 ├── crates/
-│   ├── tsundoku-abi/          # Shiori: #![no_std] ABI contracts (MsgSlot, RingHeader, SchemaId)
+│   ├── tsundoku-abi/          # Shiori: #![no_std] ABI contracts (MsgSlot, RingHeader, SchemaId, CONTROL_V1)
+│   ├── tsundoku-satsu/        # Satsu: #![no_std] zero-alloc *.satsu.toml topology parser & validator
 │   ├── tsundoku-node/         # Shiori: #![no_std] userspace runtime, SPSC rings & sys_sync wrapper
 │   └── tsundoku-kernel/       # Hon: 64-bit Ring 0 kernel for Limine (x86_64-unknown-none)
 ├── include/
 │   └── shiori.h               # C11 binary ABI header for polyglot C/C++/Zig userspace nodes
 ├── nodes/
+│   ├── shisho/                # Ring 3 graph supervisor (Satsu boot, CONTROL_V1, 5-phase Hot-Swap)
+│   ├── kagami/                # Ring 3 Wiretap/Tee proxy & deterministic Replay inspector node
 │   ├── kbd-ps2/               # Ring 3 PS/2 keyboard driver (IoPortCap 0x60/0x64 + IrqCap 1)
 │   ├── router-demo/           # Ring 3 KeyEvent -> ConsoleText + Zero-Copy 64 KiB banner router
 │   ├── fb-console/            # Ring 3 linear framebuffer console (8x16 font + Zero-Copy banner blit)
@@ -67,7 +72,7 @@ See [docs/ROADMAP.md](docs/ROADMAP.md) for concrete technical checklists and QEM
 | **M1** | QEMU Oracle & Early 64-bit Ring 0 *(✅)* | UEFI/Limine boot in QEMU, COM1 serial logs, GDT/IDT/TSS, APIC, PMM (`FrameMeta`), VMM (4-level paging + HHDM), `isa-debug-exit`. |
 | **M2** | `Shiori` Rings & Ring 3 Prototype *(✅)* | `SYSCALL`/`SYSRET`, scheduler, `ControlPage`, `PortRing`, `sys_sync`, 3-node loop (`kbd-ps2` → `router-demo` → `fb-console`), `shiori.h`. |
 | **M3** | MMU Move Semantics (Zero-Copy) *(✅)* | `PAGE_TRANSFER`, batching, `PCID`/`INVPCID`, cross-node 64 KiB ping-pong transfer + fail-fast `#PF` on sender use-after-move. |
-| **M4** | Librarian `Shisho` & `Kagami` | Graph supervisor `Shisho`, `*.satsu.toml` profiles, 5-phase live hot-swap, `Kagami` wiretap/tee & replay node. |
+| **M4** | Librarian `Shisho` & `Kagami` *(✅)* | Graph supervisor `Shisho`, `*.satsu.toml` profiles, 5-phase live hot-swap, `Kagami` wiretap/tee & replay node. |
 | **M5** | Storage & 64-bit `BunkoFS` | PCI, `blk-virtio` / `blk-ram`, 64-bit `BunkoFS` (4 KiB blocks, extents, capability subtrees, `FsDelta` stream), `mkfs-bunko`. |
 | **M6** | Graph Shell `Yomi` | Bash-like ergonomics (history, `Tab`, variables, `*.yomi` scripts, redirections, coreutils) + native Patchbay commands (`wire`, `tap`, `swap`). |
 | **M7** | Config Editor `Fude` | `nano`-style console TUI editor (`^O`/`^X`/`^W`/`^K`/`^U`), UTF-8, `.satsu.toml` & `.yomi` highlighting over `BunkoFS`. |
@@ -76,22 +81,22 @@ See [docs/ROADMAP.md](docs/ROADMAP.md) for concrete technical checklists and QEM
 
 ---
 
-## Quick Start (Current Stage: M3)
+## Quick Start (Current Stage: M4)
 
 ```powershell
 # Verify installed toolchain (Rust nightly, x86_64-unknown-none, QEMU/OVMF)
 cargo xtask check-env --require-qemu
 
-# Run host unit tests for ABI, SPSC rings, and Zero-Copy page transfer helpers
+# Run host unit tests for ABI, Satsu parser, SPSC rings, and Zero-Copy page transfer helpers
 cargo test
 
-# Cross-compile the higher-half ELF64 kernel and Ring 3 Patchbay nodes
+# Cross-compile the higher-half ELF64 kernel and Ring 3 Patchbay nodes (including Shisho & Kagami)
 cargo xtask build-kernel
 cargo xtask build-nodes
 
-# Run headless QEMU M1–M3 self-test oracle (Ring 0, Ring 3, Zero-Copy Move, #GP & #PF isolation)
+# Run headless QEMU M1–M4 self-test oracle (Ring 0, Shisho Satsu boot, Zero-Copy Move, 5-phase Hot-Swap, Kagami Replay)
 cargo xtask test
 
-# Boot interactively in QEMU with graphical window + keyboard -> fb-console + Zero-Copy banner
+# Boot interactively in QEMU via Shisho + configs/boot.satsu.toml
 cargo xtask run
 ```

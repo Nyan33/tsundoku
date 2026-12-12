@@ -1,0 +1,11 @@
+[package]
+name = "shisho"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Shisho (Librarian): Ring 3 Patchbay graph supervisor, Satsu loader, and 5-phase Hot-Swap"
+
+[dependencies]
+tsundoku-node.workspace = true
+tsundoku-satsu.workspace = true

@@ -137,7 +137,11 @@ impl AddressSpace {
                 mapper.map_to_with_table_flags(page, frame, flags, parent_flags, &mut alloc)
             }
             .map_err(|_| "AddressSpace::map_user_page failed")?;
-            flush.ignore(); // Address space is not necessarily active on CR3 yet.
+            if Cr3::read_raw().0 == self.pml4_frame {
+                flush.flush();
+            } else {
+                flush.ignore();
+            }
             Ok(())
         })
     }

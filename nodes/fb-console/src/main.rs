@@ -223,21 +223,18 @@ impl FbConsole {
 #[unsafe(no_mangle)]
 pub extern "C" fn _start(cp_ptr: *const ControlPage) -> ! {
     let client = unsafe { ControlPageClient::from_raw(cp_ptr) }.expect("valid ControlPage");
-    let mut text_in = client.open_reader(0).expect("ConsoleText input on slot 0");
-    let mut banner_in = client.open_reader(1);
-    let mut banner_return_out = client.open_writer(2);
+    let mut text_in = client.wait_open_reader(0);
+    let mut banner_in = Some(client.wait_open_reader(1));
+    let mut banner_return_out = Some(client.wait_open_writer(2));
     let mut uam_in = client.open_reader(3);
 
     let mut console = FbConsole::new(client.framebuffer());
     sys_debug_log("fb-console ready");
 
-    let mut wait_mask = WaitMask::bit(0).unwrap();
-    if banner_in.is_some() {
-        wait_mask = wait_mask.union(WaitMask::bit(1).unwrap());
-    }
-    if uam_in.is_some() {
-        wait_mask = wait_mask.union(WaitMask::bit(3).unwrap());
-    }
+    let wait_mask = WaitMask::bit(0)
+        .unwrap()
+        .union(WaitMask::bit(1).unwrap())
+        .union(WaitMask::bit(3).unwrap());
 
     let node_loop = NodeLoop::new(64);
 
@@ -290,6 +287,10 @@ pub extern "C" fn _start(cp_ptr: *const ControlPage) -> ! {
         }
 
         // M3 Use-After-Move receiver integrity check (16 pages from `uam-probe`).
+        // Slot 3 may be dynamically bound by `Shisho` after initial boot wiring.
+        if uam_in.is_none() {
+            uam_in = client.open_reader(3);
+        }
         if let Some(uin) = uam_in.as_mut() {
             while let Ok((span, desc)) = recv_pages(uin) {
                 let meta = BannerFrameMeta::from_bytes(&desc.inline_meta);

@@ -52,10 +52,10 @@ fn send_text(client: &ControlPageClient, out: &mut RingWriter, bytes: &[u8]) {
 #[unsafe(no_mangle)]
 pub extern "C" fn _start(cp_ptr: *const ControlPage) -> ! {
     let client = unsafe { ControlPageClient::from_raw(cp_ptr) }.expect("valid ControlPage");
-    let mut key_in = client.open_reader(0).expect("KeyEvent input on slot 0");
-    let mut text_out = client.open_writer(1).expect("ConsoleText output on slot 1");
-    let mut fb_out = client.open_writer(2);
-    let mut fb_return_in = client.open_reader(3);
+    let mut key_in = client.wait_open_reader(0);
+    let mut text_out = client.wait_open_writer(1);
+    let mut fb_out = Some(client.wait_open_writer(2));
+    let mut fb_return_in = Some(client.wait_open_reader(3));
 
     let key_wait = WaitMask::bit(0).unwrap();
 

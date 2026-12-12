@@ -93,8 +93,8 @@ fn decode_set1(code: u8, shift: bool, caps: bool) -> u32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn _start(cp_ptr: *const ControlPage) -> ! {
     let client = unsafe { ControlPageClient::from_raw(cp_ptr) }.expect("valid ControlPage");
-    let mut irq_in = client.open_reader(0).expect("IRQ input port on slot 0");
-    let mut key_out = client.open_writer(1).expect("KeyEvent output port on slot 1");
+    let mut irq_in = client.wait_open_reader(0);
+    let mut key_out = client.wait_open_writer(1);
 
     // Verify hardware IoPortCap(0x64) access succeeds cleanly in Ring 3.
     let _status = unsafe { inb(PS2_STATUS_PORT) };

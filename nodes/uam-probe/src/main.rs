@@ -30,7 +30,7 @@ fn fnv1a_32(data: &[u8]) -> u32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn _start(cp_ptr: *const ControlPage) -> ! {
     let client = unsafe { ControlPageClient::from_raw(cp_ptr) }.expect("valid ControlPage");
-    let mut out = client.open_writer(0).expect("FRAMEBUFFER_V1 output on slot 0");
+    let mut out = client.wait_open_writer(0);
     let mut pool = OwnedPagePool::from_control_page(&client).expect("owned page arena");
 
     let mut span = pool.take_span(16).expect("16 pages (64 KiB) from arena");

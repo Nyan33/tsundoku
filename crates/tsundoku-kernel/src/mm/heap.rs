@@ -8,7 +8,7 @@ use x86_64::structures::paging::PageTableFlags;
 use super::{pmm, vmm};
 
 pub const HEAP_START: u64 = 0xffff_c000_0000_0000;
-pub const HEAP_SIZE: usize = 1024 * 1024; // 1 MiB (256 x 4 KiB pages)
+pub const HEAP_SIZE: usize = 4 * 1024 * 1024; // 4 MiB (1024 x 4 KiB pages)
 
 #[global_allocator]
 static ALLOCATOR: LockedHeap = LockedHeap::empty();

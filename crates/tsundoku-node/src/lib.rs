@@ -327,11 +327,11 @@ impl ControlPageClient {
             return None;
         }
         let page = self.page();
-        if PortDirection::from_u8(page.port_dirs[idx]) != PortDirection::Input {
-            return None;
-        }
-        let vaddr = page.port_vaddrs[idx];
-        if vaddr == 0 {
+        // SAFETY: `ControlPage` may be updated dynamically by `Hon` on `BindPort`/`RewirePort`.
+        let dir = unsafe { core::ptr::read_volatile(&page.port_dirs[idx]) };
+        let vaddr = unsafe { core::ptr::read_volatile(&page.port_vaddrs[idx]) };
+        core::sync::atomic::fence(Ordering::Acquire);
+        if PortDirection::from_u8(dir) != PortDirection::Input || vaddr == 0 {
             return None;
         }
         // SAFETY: Kernel populated `port_vaddrs[idx]` with a mapped shared `PortRing`.
@@ -344,15 +344,35 @@ impl ControlPageClient {
             return None;
         }
         let page = self.page();
-        if PortDirection::from_u8(page.port_dirs[idx]) != PortDirection::Output {
-            return None;
-        }
-        let vaddr = page.port_vaddrs[idx];
-        if vaddr == 0 {
+        // SAFETY: `ControlPage` may be updated dynamically by `Hon` on `BindPort`/`RewirePort`.
+        let dir = unsafe { core::ptr::read_volatile(&page.port_dirs[idx]) };
+        let vaddr = unsafe { core::ptr::read_volatile(&page.port_vaddrs[idx]) };
+        core::sync::atomic::fence(Ordering::Acquire);
+        if PortDirection::from_u8(dir) != PortDirection::Output || vaddr == 0 {
             return None;
         }
         // SAFETY: Kernel populated `port_vaddrs[idx]` with a writable shared `PortRing`.
         unsafe { RingWriter::from_raw(vaddr as *mut u8) }
+    }
+
+    /// Waits until `Shisho` dynamically binds an input port to `slot`, then opens it.
+    pub fn wait_open_reader(&self, slot: u8) -> RingReader {
+        loop {
+            if let Some(reader) = self.open_reader(slot) {
+                return reader;
+            }
+            let _ = sys_sync(WaitMask::EMPTY, SyncFlags::empty(), 2_000_000);
+        }
+    }
+
+    /// Waits until `Shisho` dynamically binds an output port to `slot`, then opens it.
+    pub fn wait_open_writer(&self, slot: u8) -> RingWriter {
+        loop {
+            if let Some(writer) = self.open_writer(slot) {
+                return writer;
+            }
+            let _ = sys_sync(WaitMask::EMPTY, SyncFlags::empty(), 2_000_000);
+        }
     }
 
     /// Marks local output `slot` as having new messages ready for its peer.
