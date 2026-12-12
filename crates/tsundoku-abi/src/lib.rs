@@ -1,16 +1,19 @@
 #![no_std]
 #![deny(unsafe_code)]
 
-//! Shared `#![no_std]` ABI contracts between the Tsundoku OS Ring 0 kernel
-//! and Ring 3 Patchbay nodes.
+//! Shared `#![no_std]` ABI contracts (`Shiori`) between the Tsundoku OS Ring 0
+//! kernel (`Hon`) and Ring 3 Patchbay nodes.
 
 use core::mem::{align_of, size_of};
 use core::sync::atomic::{AtomicU32, AtomicU64};
 
 use bitflags::bitflags;
 
-/// Syscall number for the single synchronization / wakeup syscall (`sys_sync`).
+/// Syscall number for the single data-plane synchronization syscall (`sys_sync`).
 pub const SYS_SYNC_NR: u64 = 0;
+
+/// Temporary M2 bootstrap diagnostic syscall (`sys_debug_log(ptr, len)`) until `Shisho`/`Kagami`.
+pub const SYS_DEBUG_LOG_NR: u64 = 1;
 
 /// Base MMU page size in bytes (4 KiB).
 pub const PAGE_SIZE: usize = 4096;
@@ -21,8 +24,35 @@ pub const CACHE_LINE_SIZE: usize = 64;
 /// Maximum inline payload size embedded inside a single 64-byte [`MsgSlot`].
 pub const MAX_INLINE_PAYLOAD: usize = 48;
 
+/// Maximum UTF-8 bytes packed inside a single inline [`ConsoleTextChunk`].
+pub const MAX_CONSOLE_TEXT_BYTES: usize = 46;
+
 /// Maximum number of local port slots indexed by [`WaitMask`] in a [`ControlPage`].
 pub const MAX_BOUND_PORTS: usize = 64;
+
+/// Default number of 64-byte [`MsgSlot`] entries per [`PortRing`] (power of two).
+pub const DEFAULT_RING_CAPACITY: usize = 128;
+
+/// Byte offset from the start of a shared ring region to slot 0 (`MsgSlot[0]`).
+pub const RING_SLOTS_OFFSET: usize = size_of::<RingHeader>();
+
+/// Fixed lower-half virtual address of a node's 4 KiB [`ControlPage`].
+pub const USER_CONTROL_PAGE_VADDR: u64 = 0x0000_0000_1000_0000;
+
+/// Base lower-half virtual address for mapped [`PortRing`] regions (slot `i` at `base + i * stride`).
+pub const USER_RING_BASE_VADDR: u64 = 0x0000_0000_2000_0000;
+
+/// Virtual address stride between consecutive local port ring mappings (64 KiB).
+pub const USER_RING_STRIDE: u64 = 0x0001_0000;
+
+/// Base lower-half virtual address for device MMIO mappings (e.g., linear framebuffer).
+pub const USER_MMIO_BASE_VADDR: u64 = 0x0000_0000_4000_0000;
+
+/// Top of initial Ring 3 user stack (exclusive).
+pub const USER_STACK_TOP: u64 = 0x0000_7FFF_F000_0000;
+
+/// Initial Ring 3 user stack size in bytes (64 KiB).
+pub const USER_STACK_SIZE: usize = 64 * 1024;
 
 /// Unique identifier of a graph node (userspace process / capability domain).
 #[repr(transparent)]
@@ -60,6 +90,16 @@ impl WaitMask {
     /// Returns `true` if no bits are set.
     pub const fn is_empty(self) -> bool {
         self.0 == 0
+    }
+
+    /// Returns the union of two masks.
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// Returns `true` if the bit for `port_slot` is set.
+    pub const fn contains_slot(self, port_slot: u8) -> bool {
+        port_slot < 64 && (self.0 & (1u64 << port_slot)) != 0
     }
 }
 
@@ -198,6 +238,38 @@ impl PagePerms {
     }
 }
 
+bitflags! {
+    /// Keyboard modifier bitmask carried in [`KeyEventPayload`].
+    #[repr(transparent)]
+    #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+    pub struct KeyModifiers: u16 {
+        const SHIFT = 1 << 0;
+        const CTRL = 1 << 1;
+        const ALT = 1 << 2;
+        const CAPS_LOCK = 1 << 3;
+        const EXTENDED = 1 << 4;
+    }
+}
+
+/// Direction of a local port slot mapped into a node's [`ControlPage`].
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum PortDirection {
+    Unused = 0,
+    Input = 1,
+    Output = 2,
+}
+
+impl PortDirection {
+    pub const fn from_u8(raw: u8) -> Self {
+        match raw {
+            1 => Self::Input,
+            2 => Self::Output,
+            _ => Self::Unused,
+        }
+    }
+}
+
 /// Lifecycle state of a shared [`PortRing`], mutated by the kernel during wiring and hot-swap.
 #[repr(u32)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -218,6 +290,213 @@ impl PortState {
             3 => Some(Self::Closed),
             _ => None,
         }
+    }
+}
+
+/// 24-byte inline payload for `tsundoku.hw.irq.v1` hardware IRQ notifications.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct IrqEventPayload {
+    pub gsi: u32,
+    pub count: u32,
+    pub timestamp_ns: u64,
+    pub raw_byte: u8,
+    pub has_raw_byte: u8,
+    pub _reserved: [u8; 6],
+}
+
+impl IrqEventPayload {
+    pub const BYTE_LEN: usize = 24;
+
+    pub fn to_bytes(&self) -> [u8; Self::BYTE_LEN] {
+        let mut buf = [0u8; Self::BYTE_LEN];
+        buf[0..4].copy_from_slice(&self.gsi.to_le_bytes());
+        buf[4..8].copy_from_slice(&self.count.to_le_bytes());
+        buf[8..16].copy_from_slice(&self.timestamp_ns.to_le_bytes());
+        buf[16] = self.raw_byte;
+        buf[17] = self.has_raw_byte;
+        buf[18..24].copy_from_slice(&self._reserved);
+        buf
+    }
+
+    pub fn from_bytes(buf: &[u8]) -> Option<Self> {
+        if buf.len() < Self::BYTE_LEN {
+            return None;
+        }
+        let mut u32_buf = [0u8; 4];
+        let mut u64_buf = [0u8; 8];
+        let mut reserved = [0u8; 6];
+
+        u32_buf.copy_from_slice(&buf[0..4]);
+        let gsi = u32::from_le_bytes(u32_buf);
+        u32_buf.copy_from_slice(&buf[4..8]);
+        let count = u32::from_le_bytes(u32_buf);
+        u64_buf.copy_from_slice(&buf[8..16]);
+        let timestamp_ns = u64::from_le_bytes(u64_buf);
+        reserved.copy_from_slice(&buf[18..24]);
+
+        Some(Self {
+            gsi,
+            count,
+            timestamp_ns,
+            raw_byte: buf[16],
+            has_raw_byte: buf[17],
+            _reserved: reserved,
+        })
+    }
+
+    pub fn to_msg_slot(&self, seq: u32) -> Result<MsgSlot, AbiError> {
+        MsgSlot::inline(schema::IRQ_EVENT_V1, seq, &self.to_bytes())
+    }
+
+    pub fn from_msg_slot(slot: &MsgSlot) -> Option<Self> {
+        if slot.schema_id != schema::IRQ_EVENT_V1
+            || !slot.flags.contains(MsgFlags::INLINE)
+            || (slot.len as usize) < Self::BYTE_LEN
+        {
+            return None;
+        }
+        Self::from_bytes(&slot.payload[..Self::BYTE_LEN])
+    }
+}
+
+/// 16-byte inline payload for `tsundoku.input.key.v1` decoded keyboard events.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct KeyEventPayload {
+    pub scancode: u16,
+    pub modifiers: KeyModifiers,
+    pub codepoint: u32,
+    pub pressed: u8,
+    pub _reserved: [u8; 7],
+}
+
+impl KeyEventPayload {
+    pub const BYTE_LEN: usize = 16;
+
+    pub fn to_bytes(&self) -> [u8; Self::BYTE_LEN] {
+        let mut buf = [0u8; Self::BYTE_LEN];
+        buf[0..2].copy_from_slice(&self.scancode.to_le_bytes());
+        buf[2..4].copy_from_slice(&self.modifiers.bits().to_le_bytes());
+        buf[4..8].copy_from_slice(&self.codepoint.to_le_bytes());
+        buf[8] = self.pressed;
+        buf[9..16].copy_from_slice(&self._reserved);
+        buf
+    }
+
+    pub fn from_bytes(buf: &[u8]) -> Option<Self> {
+        if buf.len() < Self::BYTE_LEN {
+            return None;
+        }
+        let mut u16_buf = [0u8; 2];
+        let mut u32_buf = [0u8; 4];
+        let mut reserved = [0u8; 7];
+
+        u16_buf.copy_from_slice(&buf[0..2]);
+        let scancode = u16::from_le_bytes(u16_buf);
+        u16_buf.copy_from_slice(&buf[2..4]);
+        let modifiers = KeyModifiers::from_bits_truncate(u16::from_le_bytes(u16_buf));
+        u32_buf.copy_from_slice(&buf[4..8]);
+        let codepoint = u32::from_le_bytes(u32_buf);
+        reserved.copy_from_slice(&buf[9..16]);
+
+        Some(Self {
+            scancode,
+            modifiers,
+            codepoint,
+            pressed: buf[8],
+            _reserved: reserved,
+        })
+    }
+
+    pub fn to_msg_slot(&self, seq: u32) -> Result<MsgSlot, AbiError> {
+        MsgSlot::inline(schema::KEY_EVENT_V1, seq, &self.to_bytes())
+    }
+
+    pub fn from_msg_slot(slot: &MsgSlot) -> Option<Self> {
+        if slot.schema_id != schema::KEY_EVENT_V1
+            || !slot.flags.contains(MsgFlags::INLINE)
+            || (slot.len as usize) < Self::BYTE_LEN
+        {
+            return None;
+        }
+        Self::from_bytes(&slot.payload[..Self::BYTE_LEN])
+    }
+}
+
+/// 48-byte inline payload for `tsundoku.console.text.v1` console text chunks.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct ConsoleTextChunk {
+    pub len: u8,
+    pub flags: u8,
+    pub bytes: [u8; MAX_CONSOLE_TEXT_BYTES],
+}
+
+impl ConsoleTextChunk {
+    pub const BYTE_LEN: usize = MAX_INLINE_PAYLOAD;
+    pub const FLAG_FLUSH: u8 = 1 << 0;
+    pub const FLAG_CLEAR: u8 = 1 << 1;
+
+    pub fn from_bytes_slice(data: &[u8], flags: u8) -> Result<Self, AbiError> {
+        if data.len() > MAX_CONSOLE_TEXT_BYTES {
+            return Err(AbiError::InvalidArg);
+        }
+        let mut bytes = [0u8; MAX_CONSOLE_TEXT_BYTES];
+        bytes[..data.len()].copy_from_slice(data);
+        Ok(Self {
+            len: data.len() as u8,
+            flags,
+            bytes,
+        })
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        let len = (self.len as usize).min(MAX_CONSOLE_TEXT_BYTES);
+        &self.bytes[..len]
+    }
+
+    pub fn as_str(&self) -> Option<&str> {
+        core::str::from_utf8(self.as_bytes()).ok()
+    }
+
+    pub fn to_bytes(&self) -> [u8; Self::BYTE_LEN] {
+        let mut buf = [0u8; Self::BYTE_LEN];
+        buf[0] = self.len;
+        buf[1] = self.flags;
+        buf[2..48].copy_from_slice(&self.bytes);
+        buf
+    }
+
+    pub fn from_bytes(buf: &[u8]) -> Option<Self> {
+        if buf.len() < 2 {
+            return None;
+        }
+        let len = buf[0] as usize;
+        if len > MAX_CONSOLE_TEXT_BYTES || buf.len() < 2 + len {
+            return None;
+        }
+        let mut bytes = [0u8; MAX_CONSOLE_TEXT_BYTES];
+        bytes[..len].copy_from_slice(&buf[2..2 + len]);
+        Some(Self {
+            len: buf[0],
+            flags: buf[1],
+            bytes,
+        })
+    }
+
+    pub fn to_msg_slot(&self, seq: u32) -> Result<MsgSlot, AbiError> {
+        let wire_len = 2 + (self.len as usize).min(MAX_CONSOLE_TEXT_BYTES);
+        let raw = self.to_bytes();
+        MsgSlot::inline(schema::CONSOLE_TEXT_V1, seq, &raw[..wire_len])
+    }
+
+    pub fn from_msg_slot(slot: &MsgSlot) -> Option<Self> {
+        if slot.schema_id != schema::CONSOLE_TEXT_V1 || !slot.flags.contains(MsgFlags::INLINE) {
+            return None;
+        }
+        let valid_len = (slot.len as usize).min(MAX_INLINE_PAYLOAD);
+        Self::from_bytes(&slot.payload[..valid_len])
     }
 }
 
@@ -371,6 +650,21 @@ pub struct ConsumerCursor {
     pub _pad: [u8; CACHE_LINE_SIZE - size_of::<AtomicU32>()],
 }
 
+impl ConsumerCursor {
+    pub const fn new() -> Self {
+        Self {
+            head: AtomicU32::new(0),
+            _pad: [0u8; CACHE_LINE_SIZE - size_of::<AtomicU32>()],
+        }
+    }
+}
+
+impl Default for ConsumerCursor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Cache-line-isolated producer cursor inside [`RingHeader`].
 #[repr(C, align(64))]
 #[derive(Debug)]
@@ -378,6 +672,22 @@ pub struct ProducerCursor {
     pub tail: AtomicU32,
     pub pending_notify: AtomicU32,
     pub _pad: [u8; CACHE_LINE_SIZE - 2 * size_of::<AtomicU32>()],
+}
+
+impl ProducerCursor {
+    pub const fn new() -> Self {
+        Self {
+            tail: AtomicU32::new(0),
+            pending_notify: AtomicU32::new(0),
+            _pad: [0u8; CACHE_LINE_SIZE - 2 * size_of::<AtomicU32>()],
+        }
+    }
+}
+
+impl Default for ProducerCursor {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// Cache-line-isolated port metadata inside [`RingHeader`].
@@ -392,6 +702,19 @@ pub struct RingMeta {
     pub _reserved: [u8; CACHE_LINE_SIZE - 28],
 }
 
+impl RingMeta {
+    pub const fn new(schema_id: SchemaId, port_id: PortId, capacity: u32) -> Self {
+        Self {
+            schema_id,
+            port_id,
+            capacity_mask: capacity.saturating_sub(1),
+            state: AtomicU32::new(PortState::Active as u32),
+            flags: 0,
+            _reserved: [0u8; CACHE_LINE_SIZE - 28],
+        }
+    }
+}
+
 /// Shared SPSC ring header placed at the start of a shared memory port region.
 #[repr(C, align(64))]
 #[derive(Debug)]
@@ -399,6 +722,46 @@ pub struct RingHeader {
     pub consumer: ConsumerCursor,
     pub producer: ProducerCursor,
     pub meta: RingMeta,
+}
+
+impl RingHeader {
+    pub const fn new(schema_id: SchemaId, port_id: PortId, capacity: u32) -> Self {
+        Self {
+            consumer: ConsumerCursor::new(),
+            producer: ProducerCursor::new(),
+            meta: RingMeta::new(schema_id, port_id, capacity),
+        }
+    }
+
+    /// Returns the number of slots in this ring (`capacity_mask + 1`).
+    pub const fn capacity(&self) -> usize {
+        (self.meta.capacity_mask as usize) + 1
+    }
+}
+
+/// Optional linear framebuffer capability metadata passed to display nodes in [`ControlPage`].
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct FramebufferMeta {
+    pub vaddr: u64,
+    pub size: u64,
+    pub width: u32,
+    pub height: u32,
+    pub pitch: u32,
+    pub bpp: u16,
+    pub pixel_format: u16,
+}
+
+impl FramebufferMeta {
+    pub const ZEROED: Self = Self {
+        vaddr: 0,
+        size: 0,
+        width: 0,
+        height: 0,
+        pitch: 0,
+        bpp: 0,
+        pixel_format: 0,
+    };
 }
 
 /// Per-node 4 KiB control page shared between a Ring 3 node and the Ring 0 kernel.
@@ -409,10 +772,42 @@ pub struct ControlPage {
     pub notify_mask: AtomicU64,
     pub ready_mask: AtomicU64,
     pub bound_ports: [PortId; MAX_BOUND_PORTS],
-    pub _reserved: [u8; PAGE_SIZE - 24 - MAX_BOUND_PORTS * size_of::<PortId>()],
+    pub port_vaddrs: [u64; MAX_BOUND_PORTS],
+    pub port_dirs: [u8; MAX_BOUND_PORTS],
+    pub fb: FramebufferMeta,
+    pub _reserved: [u8; PAGE_SIZE
+        - 24
+        - MAX_BOUND_PORTS * size_of::<PortId>()
+        - MAX_BOUND_PORTS * size_of::<u64>()
+        - MAX_BOUND_PORTS
+        - size_of::<FramebufferMeta>()],
+}
+
+impl ControlPage {
+    /// Creates a zero-initialized [`ControlPage`] for `node_id`.
+    pub const fn new(node_id: NodeId) -> Self {
+        Self {
+            node_id,
+            notify_mask: AtomicU64::new(0),
+            ready_mask: AtomicU64::new(0),
+            bound_ports: [PortId(0); MAX_BOUND_PORTS],
+            port_vaddrs: [0u64; MAX_BOUND_PORTS],
+            port_dirs: [PortDirection::Unused as u8; MAX_BOUND_PORTS],
+            fb: FramebufferMeta::ZEROED,
+            _reserved: [0u8; PAGE_SIZE
+                - 24
+                - MAX_BOUND_PORTS * size_of::<PortId>()
+                - MAX_BOUND_PORTS * size_of::<u64>()
+                - MAX_BOUND_PORTS
+                - size_of::<FramebufferMeta>()],
+        }
+    }
 }
 
 const _: () = {
+    assert!(size_of::<IrqEventPayload>() == IrqEventPayload::BYTE_LEN);
+    assert!(size_of::<KeyEventPayload>() == KeyEventPayload::BYTE_LEN);
+    assert!(size_of::<ConsoleTextChunk>() == ConsoleTextChunk::BYTE_LEN);
     assert!(size_of::<PageTransferDesc>() == MAX_INLINE_PAYLOAD);
     assert!(size_of::<MsgSlot>() == CACHE_LINE_SIZE);
     assert!(align_of::<MsgSlot>() == CACHE_LINE_SIZE);
@@ -420,6 +815,7 @@ const _: () = {
     assert!(size_of::<ProducerCursor>() == CACHE_LINE_SIZE);
     assert!(size_of::<RingMeta>() == CACHE_LINE_SIZE);
     assert!(size_of::<RingHeader>() == 3 * CACHE_LINE_SIZE);
+    assert!(size_of::<FramebufferMeta>() == 32);
     assert!(size_of::<ControlPage>() == PAGE_SIZE);
     assert!(align_of::<ControlPage>() == PAGE_SIZE);
 };
@@ -430,11 +826,15 @@ mod tests {
 
     #[test]
     fn abi_sizes_and_alignments_match_spec() {
+        assert_eq!(size_of::<IrqEventPayload>(), 24);
+        assert_eq!(size_of::<KeyEventPayload>(), 16);
+        assert_eq!(size_of::<ConsoleTextChunk>(), 48);
         assert_eq!(size_of::<PageTransferDesc>(), 48);
         assert_eq!(size_of::<MsgSlot>(), 64);
         assert_eq!(align_of::<MsgSlot>(), 64);
         assert_eq!(size_of::<RingHeader>(), 192);
         assert_eq!(align_of::<RingHeader>(), 64);
+        assert_eq!(size_of::<FramebufferMeta>(), 32);
         assert_eq!(size_of::<ControlPage>(), 4096);
         assert_eq!(align_of::<ControlPage>(), 4096);
     }
@@ -453,6 +853,37 @@ mod tests {
             MsgSlot::inline(schema::CONSOLE_TEXT_V1, 1, &oversized),
             Err(AbiError::InvalidArg)
         );
+    }
+
+    #[test]
+    fn typed_m2_payloads_roundtrip_cleanly() {
+        let irq = IrqEventPayload {
+            gsi: 1,
+            count: 7,
+            timestamp_ns: 123_456_789,
+            raw_byte: 0x1E,
+            has_raw_byte: 1,
+            _reserved: [0; 6],
+        };
+        let irq_slot = irq.to_msg_slot(1).unwrap();
+        assert_eq!(IrqEventPayload::from_msg_slot(&irq_slot), Some(irq));
+
+        let key = KeyEventPayload {
+            scancode: 0x1E,
+            modifiers: KeyModifiers::SHIFT,
+            codepoint: 'A' as u32,
+            pressed: 1,
+            _reserved: [0; 7],
+        };
+        let key_slot = key.to_msg_slot(2).unwrap();
+        assert_eq!(KeyEventPayload::from_msg_slot(&key_slot), Some(key));
+
+        let text = ConsoleTextChunk::from_bytes_slice(b"tsundoku\n", ConsoleTextChunk::FLAG_FLUSH)
+            .unwrap();
+        let text_slot = text.to_msg_slot(3).unwrap();
+        let decoded = ConsoleTextChunk::from_msg_slot(&text_slot).unwrap();
+        assert_eq!(decoded.as_str(), Some("tsundoku\n"));
+        assert_eq!(decoded.flags, ConsoleTextChunk::FLAG_FLUSH);
     }
 
     #[test]
