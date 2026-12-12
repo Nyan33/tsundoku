@@ -180,11 +180,45 @@ jobs:
             target/SHA256SUMS.txt
           retention-days: 30
 
+      - name: Update nightly tag pointer (on main / manual run)
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        run: git push -f origin HEAD:refs/tags/nightly
+
+      - name: Publish rolling Nightly Release (on main / manual run)
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: nightly
+          name: "Tsundoku OS Nightly (x86_64)"
+          prerelease: true
+          make_latest: true
+          body: |
+            Automated bootable ISO build from `main` (`${{ github.sha }}`), verified with:
+            - Host unit tests (`cargo test`) & `clippy -D warnings`
+            - Headless 2-core SMP QEMU self-test oracle (M1–M8.5)
+            - Live UEFI QEMU ISO boot smoke test (`Yomi` + `BunkoFS` + `VirtIO-Net` DHCP)
+
+            ### Quick Run in QEMU
+            ```bash
+            qemu-system-x86_64 -machine q35 -cpu max -smp 2 -m 256M \
+              -drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE.fd \
+              -cdrom tsundoku-os-x86_64.iso \
+              -drive file=bunko.img,format=raw,if=none,id=bunkodisk \
+              -device virtio-blk-pci,drive=bunkodisk,disable-modern=on \
+              -netdev user,id=net0 \
+              -device virtio-net-pci,netdev=net0,disable-modern=on
+            ```
+          files: |
+            target/tsundoku-os-x86_64.iso
+            target/bunko.img
+            target/SHA256SUMS.txt
+
       - name: Attach ISO to GitHub Release (on v* tags)
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
+          make_latest: true
           files: |
             target/tsundoku-os-x86_64.iso
             target/bunko.img
