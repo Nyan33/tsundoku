@@ -1,0 +1,10 @@
+[package]
+name = "tsundoku-nmtui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Interactive nmtui-style Network & Wi-Fi configuration TUI for Tsundoku OS (#![no_std])"
+
+[dependencies]
+tsundoku-tui.workspace = true

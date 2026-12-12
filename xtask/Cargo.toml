@@ -8,4 +8,5 @@ description = "Build, environment check, and QEMU oracle runner for Tsundoku OS"
 
 [dependencies]
 tsundoku-bunkofs.workspace = true
+tsundoku-nmtui.workspace = true
 tsundoku-yomi.workspace = true

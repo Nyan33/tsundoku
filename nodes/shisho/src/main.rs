@@ -2194,8 +2194,24 @@ fn run_m8_net_selftest(client: &ControlPageClient, ctrl: &mut ControlClient) {
     let ip_str = core::str::from_utf8(ip_resp.as_bytes()).unwrap_or("");
     let ping_resp = call_net("ping 10.0.2.2 2", &mut rpc_out, &mut rpc_in);
     let ping_str = core::str::from_utf8(ping_resp.as_bytes()).unwrap_or("");
+    // M8.5 live checks: Custom DNS override + Wi-Fi scan/connect/status!
+    let dns_set = call_net("config dns 1.1.1.1 8.8.8.8", &mut rpc_out, &mut rpc_in);
+    let dns_set_str = core::str::from_utf8(dns_set.as_bytes()).unwrap_or("");
+    let ip_after = call_net("ip", &mut rpc_out, &mut rpc_in);
+    let ip_after_str = core::str::from_utf8(ip_after.as_bytes()).unwrap_or("");
+    let wifi_scan = call_net("wifi scan --raw", &mut rpc_out, &mut rpc_in);
+    let wifi_scan_str = core::str::from_utf8(wifi_scan.as_bytes()).unwrap_or("");
+    let wifi_conn = call_net("wifi connect Cafe-Guest-WiFi", &mut rpc_out, &mut rpc_in);
+    let wifi_conn_str = core::str::from_utf8(wifi_conn.as_bytes()).unwrap_or("");
 
-    if ip_str.contains("10.0.2.15") && ping_str.contains("2 received") {
+    if ip_str.contains("10.0.2.15")
+        && ping_str.contains("2 received")
+        && dns_set_str.contains("1.1.1.1")
+        && ip_after_str.contains("1.1.1.1, 8.8.8.8")
+        && ip_after_str.contains("source: custom")
+        && wifi_scan_str.contains("Tsundoku-Lab-5G")
+        && wifi_conn_str.contains("Connected")
+    {
         sys_debug_log("M8_NET_PING_OK");
     }
 

@@ -7,3 +7,4 @@ authors.workspace = true
 description = "Yomi interactive graph shell engine (bash ergonomics + Patchbay commands, #![no_std])"
 
 [dependencies]
+tsundoku-nmtui.workspace = true

@@ -159,6 +159,8 @@ pub fn build_bunko_image(root: &Path, output: &Path, size_mb: u64) -> Result<Pat
     )?;
     let users_db = tsundoku_yomi::UserDb::default_seed().serialize();
     write_file_into(&mut fs, "/home/.users.db", users_db.as_bytes(), 14)?;
+    let net_conf = tsundoku_nmtui::NetConfig::default().serialize();
+    write_file_into(&mut fs, "/home/.net.conf", net_conf.as_bytes(), 14)?;
     write_file_into(
         &mut fs,
         "/secret/vault.txt",

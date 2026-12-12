@@ -20,6 +20,7 @@ use core::panic::PanicInfo;
 
 use linked_list_allocator::LockedHeap;
 use tsundoku_fude::{FudeEditor, FudeEvent, FudeStorage};
+use tsundoku_nmtui::{NmtuiApp, NmtuiBackend, NmtuiEvent};
 use tsundoku_node::{
     AbiError, ConsoleTextChunk, ControlPage, ControlPageClient, FsRpcOp, FsRpcPageMeta, FsRpcReply,
     FsRpcRequest, KeyEventPayload, KeyModifiers, MsgFlags, MsgSlot, NodeLoop, OwnedPagePool,
@@ -54,6 +55,24 @@ impl FudeStorage for RingYomiHost {
         self.fs_write_file(path, data, false)?;
         let _ = self.fs_sync();
         Ok(())
+    }
+}
+
+impl NmtuiBackend for RingYomiHost {
+    fn load_net_config(&mut self) -> Option<String> {
+        self.fs_read_file("/.net.conf")
+            .ok()
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+    }
+
+    fn save_net_config(&mut self, content: &str) -> Result<(), i32> {
+        self.fs_write_file("/.net.conf", content.as_bytes(), false)?;
+        let _ = self.fs_sync();
+        Ok(())
+    }
+
+    fn net_rpc(&mut self, cmd: &str) -> Result<String, i32> {
+        self.net_command(cmd)
     }
 }
 
@@ -416,6 +435,63 @@ impl YomiHost for RingYomiHost {
         Ok(String::from_utf8_lossy(&response).into_owned())
     }
 
+    fn open_nmtui(&mut self) -> Result<(), i32> {
+        if self.key_in.is_none() {
+            return Err(-6);
+        }
+        let (cols, rows) = self
+            .shisho_command("termsize")
+            .ok()
+            .and_then(|s| {
+                let mut it = s.split_whitespace();
+                let c = it.next()?.parse::<usize>().ok()?;
+                let r = it.next()?.parse::<usize>().ok()?;
+                Some((c.max(60), r.max(20)))
+            })
+            .unwrap_or((156, 48));
+
+        self.write_stdout("\x1b[?25l");
+        let mut app = NmtuiApp::new(cols, rows, self);
+        let first = app.render();
+        self.write_stdout(&first);
+
+        let key_wait = WaitMask::bit(0).unwrap();
+        let node_loop = NodeLoop::new(64);
+        loop {
+            let mut exited = false;
+            loop {
+                let maybe_slot = match self.key_in.as_mut() {
+                    Some(k) => k.try_pop().ok(),
+                    None => None,
+                };
+                let Some(slot) = maybe_slot else {
+                    break;
+                };
+                let Some(ev) = KeyEventPayload::from_msg_slot(&slot) else {
+                    continue;
+                };
+                let Some(key) = decode_key_event(&ev) else {
+                    continue;
+                };
+                let res = app.handle_key(key, self);
+                let diff = app.render();
+                self.write_stdout(&diff);
+                if res == NmtuiEvent::Exit {
+                    exited = true;
+                    break;
+                }
+            }
+            if exited {
+                break;
+            }
+            let has_key = self.key_in.as_ref().is_some_and(|k| k.available() > 0);
+            let _ = node_loop.wait_or_poll(&self.client, key_wait, u64::MAX, || has_key);
+        }
+
+        self.write_stdout("\x1b[0m\x1b[2J\x1b[H\x1b[?25h");
+        Ok(())
+    }
+
     fn open_editor(&mut self, path: &str) -> Result<(), i32> {
         if self.key_in.is_none() {
             return Err(-6);
@@ -672,6 +748,7 @@ pub extern "C" fn _start(cp_ptr: *const ControlPage) -> ! {
     }
 
     shell.load_users(&mut host);
+    shell.apply_saved_net_config(&mut host);
     sys_debug_log("yomi interactive shell ready");
 
     run_login_prompt(&mut host, &mut shell);
@@ -861,7 +938,7 @@ fn run_login_prompt(host: &mut RingYomiHost, shell: &mut YomiShell) {
             Ok(()) => {
                 host.write_stdout(&format!(
                     "\n\x1b[1;32mWelcome, {}!\x1b[0m (role=\x1b[1;36m{}\x1b[0m, home=\x1b[1;33m{}\x1b[0m)\n\
-                     Try \x1b[1;32mfastfetch\x1b[0m, \x1b[1;32mtop\x1b[0m, \x1b[1;32musers\x1b[0m, \x1b[1;32mtree\x1b[0m, \x1b[1;32mfude Documents/guide.txt\x1b[0m, \x1b[1;32mlogout\x1b[0m, or \x1b[1;32mhelp\x1b[0m.\n\n",
+                     Try \x1b[1;32mfastfetch\x1b[0m, \x1b[1;32mnmtui\x1b[0m, \x1b[1;32mip\x1b[0m, \x1b[1;32mtop\x1b[0m, \x1b[1;32musers\x1b[0m, \x1b[1;32mtree\x1b[0m, \x1b[1;32mfude Documents/guide.txt\x1b[0m, or \x1b[1;32mhelp\x1b[0m.\n\n",
                     shell.current_user,
                     shell.current_role.as_str(),
                     shell.home_dir

@@ -194,6 +194,40 @@ impl Device for PatchbayNic {
     }
 }
 
+struct WifiAp {
+    ssid: &'static str,
+    rssi: &'static str,
+    band: &'static str,
+    security: &'static str,
+}
+
+const VIRTUAL_WIFI_APS: &[WifiAp] = &[
+    WifiAp {
+        ssid: "Tsundoku-Lab-5G",
+        rssi: "-42 dBm",
+        band: "5GHz",
+        security: "WPA3-SAE",
+    },
+    WifiAp {
+        ssid: "Home-Fiber-5G",
+        rssi: "-51 dBm",
+        band: "5GHz",
+        security: "WPA2-PSK",
+    },
+    WifiAp {
+        ssid: "Cafe-Guest-WiFi",
+        rssi: "-63 dBm",
+        band: "2.4GHz",
+        security: "Open",
+    },
+    WifiAp {
+        ssid: "QEMU-SLIRP-Net",
+        rssi: "-38 dBm",
+        band: "5GHz",
+        security: "Open",
+    },
+];
+
 struct NetState {
     iface: Interface,
     sockets: SocketSet<'static>,
@@ -201,15 +235,28 @@ struct NetState {
     dns_handle: smoltcp::iface::SocketHandle,
     icmp_handle: smoltcp::iface::SocketHandle,
     dhcp_ready: bool,
+    mode_static: bool,
+    dns_override: bool,
     ipv4: Option<Ipv4Cidr>,
     gateway: Option<Ipv4Address>,
+    dhcp_dns_servers: Vec<Ipv4Address>,
     dns_servers: Vec<Ipv4Address>,
+    wifi_ssid: Option<String>,
+    wifi_security: String,
+    wifi_rssi: String,
     now_ms: i64,
     next_ephemeral_port: u16,
     next_icmp_seq: u16,
 }
 
 impl NetState {
+    fn apply_dns_to_socket(&mut self) {
+        let ips: Vec<IpAddress> = self.dns_servers.iter().map(|&d| IpAddress::Ipv4(d)).collect();
+        self.sockets
+            .get_mut::<dns::Socket>(self.dns_handle)
+            .update_servers(&ips);
+    }
+
     fn poll(&mut self, nic: &mut PatchbayNic) {
         nic.drain_rx();
         let now = Instant::from_millis(self.now_ms);
@@ -222,25 +269,24 @@ impl NetState {
         if let Some(ev) = event {
             match ev {
                 dhcpv4::Event::Configured(cfg) => {
-                    self.iface.update_ip_addrs(|addrs| {
-                        addrs.clear();
-                        let _ = addrs.push(IpCidr::Ipv4(cfg.address));
-                    });
-                    self.ipv4 = Some(cfg.address);
-                    self.gateway = cfg.router;
-                    if let Some(gw) = cfg.router {
-                        let _ = self.iface.routes_mut().add_default_ipv4_route(gw);
-                    }
-                    self.dns_servers.clear();
-                    let mut dns_ips: Vec<IpAddress> = Vec::new();
+                    self.dhcp_dns_servers.clear();
                     for s in cfg.dns_servers.iter() {
-                        self.dns_servers.push(*s);
-                        dns_ips.push(IpAddress::Ipv4(*s));
+                        self.dhcp_dns_servers.push(*s);
                     }
-                    if !dns_ips.is_empty() {
-                        self.sockets
-                            .get_mut::<dns::Socket>(self.dns_handle)
-                            .update_servers(&dns_ips);
+                    if !self.mode_static {
+                        self.iface.update_ip_addrs(|addrs| {
+                            addrs.clear();
+                            let _ = addrs.push(IpCidr::Ipv4(cfg.address));
+                        });
+                        self.ipv4 = Some(cfg.address);
+                        self.gateway = cfg.router;
+                        if let Some(gw) = cfg.router {
+                            let _ = self.iface.routes_mut().add_default_ipv4_route(gw);
+                        }
+                    }
+                    if !self.dns_override {
+                        self.dns_servers = self.dhcp_dns_servers.clone();
+                        self.apply_dns_to_socket();
                     }
                     if !self.dhcp_ready {
                         self.dhcp_ready = true;
@@ -248,8 +294,10 @@ impl NetState {
                     }
                 }
                 dhcpv4::Event::Deconfigured => {
-                    self.ipv4 = None;
-                    self.gateway = None;
+                    if !self.mode_static {
+                        self.ipv4 = None;
+                        self.gateway = None;
+                    }
                     self.dhcp_ready = false;
                 }
             }
@@ -334,21 +382,36 @@ impl NetState {
                 .collect::<Vec<_>>()
                 .join(", ")
         };
+        let mode_s = if self.mode_static {
+            "static"
+        } else if self.dhcp_ready {
+            "dhcp"
+        } else {
+            "dhcp (pending)"
+        };
+        let dns_mode_s = if self.dns_override { "custom" } else { "dhcp" };
+        let wifi_line = match &self.wifi_ssid {
+            Some(ssid) => format!(
+                "wlan0: <UP,CONNECTED> ssid=\"{ssid}\" ({}, {}) [virtual 802.11 -> eth0]\n",
+                self.wifi_rssi, self.wifi_security
+            ),
+            None => "wlan0: <DOWN,DISCONNECTED> (use 'nmtui' or 'wifi scan' to connect)\n".into(),
+        };
         format!(
             "eth0: <UP,BROADCAST,RUNNING> mtu 1500 (VirtIO-Net PCI, Zero-Copy NET_PACKET_V1)\n\
              \x20 ether   {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}\n\
-             \x20 inet    {ip_s}  (DHCP: {})\n\
+             \x20 inet    {ip_s}  (mode: {mode_s})\n\
              \x20 gateway {gw_s}\n\
-             \x20 dns     {dns_s}\n\
+             \x20 dns     {dns_s}  (source: {dns_mode_s})\n\
              \x20 RX      {} packets ({} bytes)\n\
-             \x20 TX      {} packets ({} bytes)\n",
+             \x20 TX      {} packets ({} bytes)\n\
+             {wifi_line}",
             m[0],
             m[1],
             m[2],
             m[3],
             m[4],
             m[5],
-            if self.dhcp_ready { "configured" } else { "pending" },
             nic.rx_packets,
             nic.rx_bytes,
             nic.tx_packets,
@@ -579,7 +642,168 @@ impl NetState {
                 };
                 self.cmd_curl(nic, url)
             }
-            _ => format!("net-stack: unknown command '{verb}' (try ip, ping, dns, curl)\n"),
+            "config" => self.cmd_config(nic, parts.collect()),
+            "wifi" => self.cmd_wifi(parts.collect()),
+            _ => format!("net-stack: unknown command '{verb}' (try ip, ping, dns, curl, config, wifi)\n"),
+        }
+    }
+
+    fn cmd_config(&mut self, nic: &mut PatchbayNic, args: Vec<&str>) -> String {
+        match args.as_slice() {
+            ["show"] | [] => {
+                let dns_list = self
+                    .dns_servers
+                    .iter()
+                    .map(|d| format!("{d}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!(
+                    "mode={}\nip={}\ngateway={}\ndns_source={}\ndns={}\n",
+                    if self.mode_static { "static" } else { "dhcp" },
+                    self.ipv4.map_or_else(|| "none".into(), |c| format!("{c}")),
+                    self.gateway.map_or_else(|| "none".into(), |g| format!("{g}")),
+                    if self.dns_override { "custom" } else { "dhcp" },
+                    if dns_list.is_empty() { "none".into() } else { dns_list }
+                )
+            }
+            ["mode", "dhcp"] => {
+                self.mode_static = false;
+                self.sockets
+                    .get_mut::<dhcpv4::Socket>(self.dhcp_handle)
+                    .reset();
+                self.dhcp_ready = false;
+                self.ensure_dhcp(nic, 2500);
+                format!(
+                    "OK IPv4 mode set to DHCP ({})\n",
+                    self.ipv4.map_or_else(|| "pending".into(), |c| format!("{c}"))
+                )
+            }
+            ["static", cidr_str, gw_str] => {
+                let Some((ip_s, pfx_s)) = cidr_str.split_once('/') else {
+                    return "ERR expected CIDR format A.B.C.D/prefix (e.g. 10.0.2.15/24)\n".into();
+                };
+                let (Some(ip), Ok(pfx), Some(gw)) =
+                    (parse_ipv4(ip_s), pfx_s.parse::<u8>(), parse_ipv4(gw_str))
+                else {
+                    return "ERR invalid IPv4 CIDR or gateway address\n".into();
+                };
+                if pfx > 32 {
+                    return "ERR prefix length must be 0..=32\n".into();
+                }
+                let cidr = Ipv4Cidr::new(ip, pfx);
+                self.mode_static = true;
+                self.ipv4 = Some(cidr);
+                self.gateway = Some(gw);
+                self.iface.update_ip_addrs(|addrs| {
+                    addrs.clear();
+                    let _ = addrs.push(IpCidr::Ipv4(cidr));
+                });
+                let _ = self.iface.routes_mut().add_default_ipv4_route(gw);
+                format!("OK static IPv4 applied: {cidr} via {gw}\n")
+            }
+            ["dns", "auto"] => {
+                self.dns_override = false;
+                self.dns_servers = self.dhcp_dns_servers.clone();
+                self.apply_dns_to_socket();
+                let list = self
+                    .dns_servers
+                    .iter()
+                    .map(|d| format!("{d}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!(
+                    "OK DNS switched to Auto DHCP ({})\n",
+                    if list.is_empty() { "pending".into() } else { list }
+                )
+            }
+            ["dns", rest @ ..] if !rest.is_empty() => {
+                let mut parsed = Vec::new();
+                for s in rest.iter().take(3) {
+                    let Some(ip) = parse_ipv4(s) else {
+                        return format!("ERR invalid DNS IPv4 address '{s}'\n");
+                    };
+                    parsed.push(ip);
+                }
+                self.dns_override = true;
+                self.dns_servers = parsed;
+                self.apply_dns_to_socket();
+                let list = self
+                    .dns_servers
+                    .iter()
+                    .map(|d| format!("{d}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("OK Custom DNS applied live: {list}\n")
+            }
+            _ => "usage: config <show | mode dhcp | static <ip/pfx> <gw> | dns auto | dns <ip1> [ip2]>\n".into(),
+        }
+    }
+
+    fn cmd_wifi(&mut self, args: Vec<&str>) -> String {
+        match args.as_slice() {
+            ["scan", "--raw"] => {
+                let mut out = String::new();
+                for ap in VIRTUAL_WIFI_APS {
+                    let mark = if self.wifi_ssid.as_deref() == Some(ap.ssid) {
+                        "*"
+                    } else {
+                        " "
+                    };
+                    out.push_str(&format!(
+                        "SCAN\t{mark}\t{}\t{}\t{}\t{}\n",
+                        ap.ssid, ap.rssi, ap.band, ap.security
+                    ));
+                }
+                out
+            }
+            ["scan"] | ["list"] => {
+                let mut out = String::from(
+                    "ST  SSID                     SIGNAL    BAND   SECURITY   RADIO\n",
+                );
+                for ap in VIRTUAL_WIFI_APS {
+                    let mark = if self.wifi_ssid.as_deref() == Some(ap.ssid) {
+                        "*"
+                    } else {
+                        " "
+                    };
+                    out.push_str(&format!(
+                        " {mark}  {:<24} {:<9} {:<6} {:<10} virtual-802.11\n",
+                        ap.ssid, ap.rssi, ap.band, ap.security
+                    ));
+                }
+                out
+            }
+            ["connect", ssid, rest @ ..] => {
+                let pass = rest.join(" ");
+                let known = VIRTUAL_WIFI_APS.iter().find(|a| a.ssid == *ssid);
+                let (sec, rssi) = match known {
+                    Some(ap) => (ap.security, ap.rssi),
+                    None => ("WPA2-PSK", "-55 dBm"),
+                };
+                if !sec.eq_ignore_ascii_case("Open") && pass.len() < 8 {
+                    return format!(
+                        "ERR Wi-Fi '{ssid}' ({sec}) requires a passphrase of at least 8 characters\n"
+                    );
+                }
+                self.wifi_ssid = Some((*ssid).to_string());
+                self.wifi_security = sec.to_string();
+                self.wifi_rssi = rssi.to_string();
+                format!("OK Connected wlan0 -> '{ssid}' ({sec}, {rssi}, uplink eth0)\n")
+            }
+            ["disconnect"] => {
+                self.wifi_ssid = None;
+                self.wifi_security.clear();
+                self.wifi_rssi.clear();
+                "OK Disconnected wlan0\n".into()
+            }
+            ["status"] | [] => match &self.wifi_ssid {
+                Some(ssid) => format!(
+                    "wlan0: CONNECTED to '{ssid}' ({}, {}, bridged -> eth0 VirtIO-Net)\n",
+                    self.wifi_rssi, self.wifi_security
+                ),
+                None => "wlan0: DISCONNECTED (virtual 802.11 radio ready; run 'nmtui' or 'wifi scan')\n".into(),
+            },
+            _ => "usage: wifi <scan | connect <ssid> [password] | disconnect | status>\n".into(),
         }
     }
 }
@@ -693,9 +917,15 @@ pub extern "C" fn _start(cp_ptr: *const ControlPage) -> ! {
         dns_handle,
         icmp_handle,
         dhcp_ready: false,
+        mode_static: false,
+        dns_override: false,
         ipv4: None,
         gateway: None,
+        dhcp_dns_servers: Vec::new(),
         dns_servers: Vec::new(),
+        wifi_ssid: None,
+        wifi_security: String::new(),
+        wifi_rssi: String::new(),
         now_ms: 0,
         next_ephemeral_port: 49152,
         next_icmp_seq: 1,

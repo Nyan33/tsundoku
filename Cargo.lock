@@ -359,6 +359,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "tsundoku-nmtui"
+version = "0.1.0"
+dependencies = [
+ "tsundoku-tui",
+]
+
+[[package]]
 name = "tsundoku-node"
 version = "0.1.0"
 dependencies = [
@@ -382,6 +389,9 @@ dependencies = [
 [[package]]
 name = "tsundoku-yomi"
 version = "0.1.0"
+dependencies = [
+ "tsundoku-nmtui",
+]
 
 [[package]]
 name = "uam-probe"
@@ -420,6 +430,7 @@ name = "xtask"
 version = "0.1.0"
 dependencies = [
  "tsundoku-bunkofs",
+ "tsundoku-nmtui",
  "tsundoku-yomi",
 ]
 
@@ -429,6 +440,7 @@ version = "0.1.0"
 dependencies = [
  "linked_list_allocator",
  "tsundoku-fude",
+ "tsundoku-nmtui",
  "tsundoku-node",
  "tsundoku-tui",
  "tsundoku-yomi",

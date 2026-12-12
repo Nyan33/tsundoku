@@ -9,6 +9,7 @@ description = "Tsundoku OS Ring 3 interactive graph shell node (Yomi)"
 [dependencies]
 linked_list_allocator.workspace = true
 tsundoku-fude.workspace = true
+tsundoku-nmtui.workspace = true
 tsundoku-node.workspace = true
 tsundoku-tui.workspace = true
 tsundoku-yomi.workspace = true

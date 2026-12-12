@@ -23,11 +23,11 @@ pub const BUILTIN_COMMANDS: &[&str] = &[
     "alias", "cat", "cd", "clear", "cp", "curl", "date", "df", "dmesg", "dns", "du", "echo", "env",
     "export", "false", "fastfetch", "fetch", "find", "free", "fude", "graph", "grep", "head",
     "help", "history", "id", "ifconfig", "ip", "kill", "logout", "ls", "lsblk", "lspci", "mkdir",
-    "monitor", "mv", "nano", "neofetch", "nodes", "nslookup", "passwd", "pause", "ping",
-    "poweroff", "profile", "ps", "pwd", "qos", "rand", "reboot", "restore", "resume", "rm", "run",
-    "source", "stat", "su", "swap", "sync", "sysinfo", "tap", "test", "top", "touch", "trash",
-    "tree", "true", "uname", "unset", "unwire", "uptime", "useradd", "userdel", "users", "wc",
-    "wget", "whoami", "wire",
+    "monitor", "mv", "nano", "neofetch", "netctl", "nmtui", "nodes", "nslookup", "passwd", "pause",
+    "ping", "poweroff", "profile", "ps", "pwd", "qos", "rand", "reboot", "restore", "resume", "rm",
+    "run", "source", "stat", "su", "swap", "sync", "sysinfo", "tap", "test", "top", "touch",
+    "trash", "tree", "true", "uname", "unset", "unwire", "uptime", "useradd", "userdel", "users",
+    "wc", "wget", "whoami", "wifi", "wire",
 ];
 
 /// Host environment abstraction implemented by Ring 3 `nodes/yomi` (over `BunkoFS` + `Shisho`
@@ -47,6 +47,9 @@ pub trait YomiHost {
     }
     fn shisho_command(&mut self, cmd: &str) -> Result<String, i32>;
     fn net_command(&mut self, _cmd: &str) -> Result<String, i32> {
+        Err(-6)
+    }
+    fn open_nmtui(&mut self) -> Result<(), i32> {
         Err(-6)
     }
     fn open_editor(&mut self, _path: &str) -> Result<(), i32> {
@@ -327,6 +330,33 @@ impl YomiShell {
         host.fs_write_file(&self.user_db_path, data.as_bytes(), false)?;
         let _ = host.fs_sync();
         Ok(())
+    }
+
+    /// Loads `/.net.conf` from `BunkoFS` and pushes saved non-default IPv4/DNS/Wi-Fi settings live to `net-stack`.
+    pub fn apply_saved_net_config(&self, host: &mut dyn YomiHost) {
+        if let Ok(bytes) = host.fs_read_file("/.net.conf") {
+            let text = String::from_utf8_lossy(&bytes);
+            let cfg = tsundoku_nmtui::NetConfig::parse(&text);
+            if cfg.mode_static {
+                let _ = host.net_command(&format!("config static {} {}", cfg.ip_cidr, cfg.gateway));
+            }
+            if cfg.dns_override && !cfg.dns1.trim().is_empty() {
+                let rpc = if cfg.dns2.trim().is_empty() {
+                    format!("config dns {}", cfg.dns1.trim())
+                } else {
+                    format!("config dns {} {}", cfg.dns1.trim(), cfg.dns2.trim())
+                };
+                let _ = host.net_command(&rpc);
+            }
+            if cfg.wifi_connected && !cfg.wifi_ssid.trim().is_empty() {
+                let rpc = if cfg.wifi_pass.is_empty() {
+                    format!("wifi connect {}", cfg.wifi_ssid.trim())
+                } else {
+                    format!("wifi connect {} {}", cfg.wifi_ssid.trim(), cfg.wifi_pass)
+                };
+                let _ = host.net_command(&rpc);
+            }
+        }
     }
 
     /// Authenticates and switches the active session to `username`.
@@ -915,7 +945,7 @@ impl YomiShell {
                     "\x1b[1;36mYomi\x1b[0m (Tsundoku OS Graph Shell + Multi-User)\n\
                      Files (BunkoFS): ls [-l], tree, find, du, cd [~], pwd, cat, fude/nano, echo, touch, mkdir, cp, mv, rm [-f|-r], trash [empty], restore, stat, grep, sync\n\
                      Users & Auth:    whoami, id, users, useradd <name> <pass> [admin|standard], userdel <name>, passwd [user] <pass>, su <name> [pass], logout\n\
-                     Networking (M8): ip (ifconfig), ping <host> [n], dns <domain>, curl <http://...>\n\
+                     Networking (M8): nmtui, ip, ping <host> [n], dns <domain | set <ip1> [ip2] | auto | show>, wifi [scan|connect|disconnect|status], netctl, curl <http://...>\n\
                      System & HW:     fastfetch (sysinfo/neofetch), top (monitor), free, df, lsblk, lspci, date, dmesg, rand, uname, uptime\n\
                      Processes:       nodes, graph, qos <node> <rt|ui|def|bg>, pause/resume <node>, kill <node>, wire, tap, swap, poweroff\n\
                      Syntax:          FOO=bar, $FOO, $(cmd), '...', \"...\", |, >, >>, <, if/for/while\n",
@@ -1502,7 +1532,177 @@ impl YomiShell {
                 }
                 Err(e) => (1, format!("lsblk: error ({e})\n")),
             },
-            "ip" | "ifconfig" | "ping" | "dns" | "nslookup" | "curl" | "wget" => {
+            "nmtui" => {
+                if self.current_role != UserRole::Admin {
+                    return (
+                        1,
+                        "permission denied: 'nmtui' requires admin role (use 'su user <pass>')\n"
+                            .into(),
+                    );
+                }
+                match host.open_nmtui() {
+                    Ok(()) => (0, String::new()),
+                    Err(e) => (1, format!("nmtui: cannot launch TUI ({e})\n")),
+                }
+            }
+            "dns" | "nslookup" => {
+                let sub = args.first().map(String::as_str).unwrap_or("");
+                match sub {
+                    "show" | "" => match host.net_command("config show") {
+                        Ok(resp) => (0, resp),
+                        Err(e) => (1, format!("dns: net-stack unavailable ({e})\n")),
+                    },
+                    "auto" => {
+                        if self.current_role != UserRole::Admin {
+                            return (1, "permission denied: 'dns auto' requires admin role\n".into());
+                        }
+                        let mut cfg = load_net_conf(host);
+                        cfg.dns_override = false;
+                        save_net_conf(host, &cfg);
+                        match host.net_command("config dns auto") {
+                            Ok(resp) => (0, resp),
+                            Err(e) => (1, format!("dns: net-stack unavailable ({e})\n")),
+                        }
+                    }
+                    "set" => {
+                        if self.current_role != UserRole::Admin {
+                            return (1, "permission denied: 'dns set' requires admin role\n".into());
+                        }
+                        if args.len() < 2 {
+                            return (1, "usage: dns set <primary_ip> [secondary_ip]\n".into());
+                        }
+                        let mut cfg = load_net_conf(host);
+                        cfg.dns_override = true;
+                        cfg.dns1 = args[1].clone();
+                        cfg.dns2 = args.get(2).cloned().unwrap_or_default();
+                        let rpc = if cfg.dns2.is_empty() {
+                            format!("config dns {}", cfg.dns1)
+                        } else {
+                            format!("config dns {} {}", cfg.dns1, cfg.dns2)
+                        };
+                        match host.net_command(&rpc) {
+                            Ok(resp) => {
+                                if resp.starts_with("OK") {
+                                    save_net_conf(host, &cfg);
+                                }
+                                (if resp.starts_with("OK") { 0 } else { 1 }, resp)
+                            }
+                            Err(e) => (1, format!("dns: net-stack unavailable ({e})\n")),
+                        }
+                    }
+                    _ => {
+                        let full_cmd = argv.join(" ");
+                        match host.net_command(&full_cmd) {
+                            Ok(resp) => (0, resp),
+                            Err(e) => (1, format!("dns: net-stack unavailable ({e})\n")),
+                        }
+                    }
+                }
+            }
+            "wifi" => {
+                let sub = args.first().map(String::as_str).unwrap_or("status");
+                let is_mutating = matches!(sub, "connect" | "disconnect");
+                if is_mutating && self.current_role != UserRole::Admin {
+                    return (
+                        1,
+                        "permission denied: modifying Wi-Fi requires admin role\n".into(),
+                    );
+                }
+                let full_cmd = if args.is_empty() {
+                    "wifi status".to_string()
+                } else {
+                    argv.join(" ")
+                };
+                match host.net_command(&full_cmd) {
+                    Ok(resp) => {
+                        if resp.starts_with("OK") {
+                            let mut cfg = load_net_conf(host);
+                            if sub == "connect"
+                                && let Some(ssid) = args.get(1)
+                            {
+                                cfg.wifi_connected = true;
+                                cfg.wifi_ssid = ssid.clone();
+                                cfg.wifi_pass = if args.len() > 2 {
+                                    args[2..].join(" ")
+                                } else {
+                                    String::new()
+                                };
+                                save_net_conf(host, &cfg);
+                            } else if sub == "disconnect" {
+                                cfg.wifi_connected = false;
+                                save_net_conf(host, &cfg);
+                            }
+                        }
+                        (if resp.starts_with("ERR") { 1 } else { 0 }, resp)
+                    }
+                    Err(e) => (1, format!("wifi: net-stack unavailable ({e})\n")),
+                }
+            }
+            "netctl" => {
+                let sub = args.first().map(String::as_str).unwrap_or("show");
+                match sub {
+                    "show" => {
+                        let cfg = load_net_conf(host);
+                        let live = host
+                            .net_command("config show")
+                            .unwrap_or_else(|_| "net-stack unavailable\n".into());
+                        (
+                            0,
+                            format!(
+                                "\x1b[1;36m=== Live net-stack ===\x1b[0m\n{live}\n\x1b[1;36m=== Saved /.net.conf ===\x1b[0m\n{}",
+                                cfg.serialize()
+                            ),
+                        )
+                    }
+                    "reload" => {
+                        if self.current_role != UserRole::Admin {
+                            return (1, "permission denied: 'netctl reload' requires admin role\n".into());
+                        }
+                        self.apply_saved_net_config(host);
+                        (0, "Reloaded /.net.conf and applied live to net-stack.\n".into())
+                    }
+                    "dhcp" => {
+                        if self.current_role != UserRole::Admin {
+                            return (1, "permission denied: 'netctl dhcp' requires admin role\n".into());
+                        }
+                        let mut cfg = load_net_conf(host);
+                        cfg.mode_static = false;
+                        save_net_conf(host, &cfg);
+                        match host.net_command("config mode dhcp") {
+                            Ok(r) => (0, r),
+                            Err(e) => (1, format!("netctl: error ({e})\n")),
+                        }
+                    }
+                    "static" => {
+                        if self.current_role != UserRole::Admin {
+                            return (1, "permission denied: 'netctl static' requires admin role\n".into());
+                        }
+                        if args.len() < 3 {
+                            return (1, "usage: netctl static <ip/prefix> <gateway>\n".into());
+                        }
+                        let rpc = format!("config static {} {}", args[1], args[2]);
+                        match host.net_command(&rpc) {
+                            Ok(r) => {
+                                if r.starts_with("OK") {
+                                    let mut cfg = load_net_conf(host);
+                                    cfg.mode_static = true;
+                                    cfg.ip_cidr = args[1].clone();
+                                    cfg.gateway = args[2].clone();
+                                    save_net_conf(host, &cfg);
+                                }
+                                (if r.starts_with("OK") { 0 } else { 1 }, r)
+                            }
+                            Err(e) => (1, format!("netctl: error ({e})\n")),
+                        }
+                    }
+                    _ => (
+                        1,
+                        "usage: netctl <show | reload | dhcp | static <ip/prefix> <gateway>>\n"
+                            .into(),
+                    ),
+                }
+            }
+            "ip" | "ifconfig" | "ping" | "curl" | "wget" => {
                 let full_cmd = argv.join(" ");
                 match host.net_command(&full_cmd) {
                     Ok(resp) => (0, resp),
@@ -1657,6 +1857,18 @@ impl YomiShell {
         }
         out
     }
+}
+
+fn load_net_conf(host: &mut dyn YomiHost) -> tsundoku_nmtui::NetConfig {
+    host.fs_read_file("/.net.conf")
+        .map(|b| tsundoku_nmtui::NetConfig::parse(&String::from_utf8_lossy(&b)))
+        .unwrap_or_default()
+}
+
+fn save_net_conf(host: &mut dyn YomiHost, cfg: &tsundoku_nmtui::NetConfig) {
+    let data = cfg.serialize();
+    let _ = host.fs_write_file("/.net.conf", data.as_bytes(), false);
+    let _ = host.fs_sync();
 }
 
 fn fetch_salt_hex(host: &mut dyn YomiHost) -> String {
