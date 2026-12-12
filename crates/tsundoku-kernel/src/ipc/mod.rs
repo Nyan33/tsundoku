@@ -73,6 +73,10 @@ pub static TOTAL_PAGES_TRANSFERRED: AtomicU32 = AtomicU32::new(0);
 pub static ORACLE_SHISHO_READY: AtomicBool = AtomicBool::new(false);
 pub static ORACLE_HOTSWAP_OK: AtomicBool = AtomicBool::new(false);
 pub static ORACLE_KAGAMI_OK: AtomicBool = AtomicBool::new(false);
+pub static ORACLE_M5_PCI_OK: AtomicBool = AtomicBool::new(false);
+pub static ORACLE_M5_SUBTREE_DENIED_OK: AtomicBool = AtomicBool::new(false);
+pub static ORACLE_M5_FSDELTA_OK: AtomicBool = AtomicBool::new(false);
+pub static ORACLE_M5_BUNKOFS_256K_OK: AtomicBool = AtomicBool::new(false);
 
 /// Creates a new shared SPSC `PortRing` backed by contiguous zeroed physical frames.
 pub fn create_port(schema_id: SchemaId, irq_gsi: Option<u32>) -> Result<PortId, &'static str> {
@@ -769,6 +773,18 @@ pub fn observe_user_debug_log(node_name: &str, msg: &str) {
     }
     if node_name == "shisho" && msg.contains("M4_KAGAMI_REPLAY_20_OK") {
         ORACLE_KAGAMI_OK.store(true, Ordering::SeqCst);
+    }
+    if node_name == "shisho" && msg.contains("M5_PCI_SCAN_OK") {
+        ORACLE_M5_PCI_OK.store(true, Ordering::SeqCst);
+    }
+    if node_name == "shisho" && msg.contains("M5_SUBTREE_DENIED_OK") {
+        ORACLE_M5_SUBTREE_DENIED_OK.store(true, Ordering::SeqCst);
+    }
+    if node_name == "shisho" && msg.contains("M5_FSDELTA_OK") {
+        ORACLE_M5_FSDELTA_OK.store(true, Ordering::SeqCst);
+    }
+    if node_name == "shisho" && msg.contains("M5_BUNKOFS_256K_OK") {
+        ORACLE_M5_BUNKOFS_256K_OK.store(true, Ordering::SeqCst);
     }
 }
 

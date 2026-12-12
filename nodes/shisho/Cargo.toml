@@ -7,5 +7,6 @@ authors.workspace = true
 description = "Shisho (Librarian): Ring 3 Patchbay graph supervisor, Satsu loader, and 5-phase Hot-Swap"
 
 [dependencies]
+tsundoku-bunkofs.workspace = true
 tsundoku-node.workspace = true
 tsundoku-satsu.workspace = true

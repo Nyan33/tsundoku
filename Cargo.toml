@@ -11,6 +11,7 @@ members = [
     "nodes/pci-bus",
     "nodes/blk-virtio",
     "nodes/blk-ram",
+    "nodes/bunko-fs",
     "nodes/kbd-ps2",
     "nodes/router-demo",
     "nodes/fb-console",

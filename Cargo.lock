@@ -29,6 +29,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "bunko-fs"
+version = "0.1.0"
+dependencies = [
+ "tsundoku-bunkofs",
+ "tsundoku-node",
+]
+
+[[package]]
 name = "const_fn"
 version = "0.4.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -119,6 +127,7 @@ checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 name = "shisho"
 version = "0.1.0"
 dependencies = [
+ "tsundoku-bunkofs",
  "tsundoku-node",
  "tsundoku-satsu",
 ]

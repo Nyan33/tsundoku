@@ -305,6 +305,29 @@ fn test_m2_ring3_graph(graph: BootGraph, primary_fb: Option<BootFramebuffer>) {
         }
         crate::kprintln!("[TEST] PASS: m4_hotswap_5phase");
         crate::kprintln!("[TEST] PASS: m4_kagami_wiretap_replay");
+
+        let m5_start = apic::ticks();
+        while !ipc::ORACLE_M5_PCI_OK.load(Ordering::SeqCst)
+            || !ipc::ORACLE_M5_SUBTREE_DENIED_OK.load(Ordering::SeqCst)
+            || !ipc::ORACLE_M5_FSDELTA_OK.load(Ordering::SeqCst)
+            || !ipc::ORACLE_M5_BUNKOFS_256K_OK.load(Ordering::SeqCst)
+        {
+            if apic::ticks() - m5_start > 1000 {
+                panic!(
+                    "Timed out waiting for M5 storage tests (pci={}, subtree={}, fsdelta={}, persist256k={})",
+                    ipc::ORACLE_M5_PCI_OK.load(Ordering::SeqCst),
+                    ipc::ORACLE_M5_SUBTREE_DENIED_OK.load(Ordering::SeqCst),
+                    ipc::ORACLE_M5_FSDELTA_OK.load(Ordering::SeqCst),
+                    ipc::ORACLE_M5_BUNKOFS_256K_OK.load(Ordering::SeqCst),
+                );
+            }
+            sched::yield_now();
+            hal::halt();
+        }
+        crate::kprintln!("[TEST] PASS: m5_pci_virtio_blk");
+        crate::kprintln!("[TEST] PASS: m5_bunkofs_subtree_cap");
+        crate::kprintln!("[TEST] PASS: m5_bunkofs_fsdelta");
+        crate::kprintln!("[TEST] PASS: m5_bunkofs_256k_persist");
     }
 
     sched::set_active(false);

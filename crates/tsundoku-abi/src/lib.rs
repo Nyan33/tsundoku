@@ -72,8 +72,8 @@ pub const MAX_TRANSFER_BATCH: usize = 64;
 /// Top of initial Ring 3 user stack (exclusive).
 pub const USER_STACK_TOP: u64 = 0x0000_7FFF_F000_0000;
 
-/// Initial Ring 3 user stack size in bytes (64 KiB).
-pub const USER_STACK_SIZE: usize = 64 * 1024;
+/// Initial Ring 3 user stack size in bytes (256 KiB).
+pub const USER_STACK_SIZE: usize = 256 * 1024;
 
 /// Unique identifier of a graph node (userspace process / capability domain).
 #[repr(transparent)]

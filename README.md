@@ -32,8 +32,9 @@ tsundoku/
 ├── configs/
 │   └── boot.satsu.toml        # Satsu declarative Patchbay boot topology profile
 ├── crates/
-│   ├── tsundoku-abi/          # Shiori: #![no_std] ABI contracts (MsgSlot, RingHeader, SchemaId, CONTROL_V1)
+│   ├── tsundoku-abi/          # Shiori: #![no_std] ABI contracts (MsgSlot, RingHeader, SchemaId, CONTROL_V1, BLK/FS)
 │   ├── tsundoku-satsu/        # Satsu: #![no_std] zero-alloc *.satsu.toml topology parser & validator
+│   ├── tsundoku-bunkofs/      # BunkoFS v1: #![no_std] 64-bit extent-based capability-isolated filesystem
 │   ├── tsundoku-node/         # Shiori: #![no_std] userspace runtime, SPSC rings & sys_sync wrapper
 │   └── tsundoku-kernel/       # Hon: 64-bit Ring 0 kernel for Limine (x86_64-unknown-none)
 ├── include/
@@ -41,12 +42,16 @@ tsundoku/
 ├── nodes/
 │   ├── shisho/                # Ring 3 graph supervisor (Satsu boot, CONTROL_V1, 5-phase Hot-Swap)
 │   ├── kagami/                # Ring 3 Wiretap/Tee proxy & deterministic Replay inspector node
+│   ├── pci-bus/               # Ring 3 PCI bus enumerator (IoPortCap 0xCF8..=0xCFF)
+│   ├── blk-virtio/            # Ring 3 VirtIO-Blk PCI driver (BAR0 IoPortCap + DmaCap + Zero-Copy BLK_IO_V1)
+│   ├── blk-ram/               # Ring 3 in-memory fallback block device (BLK_IO_V1)
+│   ├── bunko-fs/              # Ring 3 64-bit BunkoFS v1 server (FS_RPC_V1, FS_DELTA_V1, SubtreeCap)
 │   ├── kbd-ps2/               # Ring 3 PS/2 keyboard driver (IoPortCap 0x60/0x64 + IrqCap 1)
 │   ├── router-demo/           # Ring 3 KeyEvent -> ConsoleText + Zero-Copy 64 KiB banner router
 │   ├── fb-console/            # Ring 3 linear framebuffer console (8x16 font + Zero-Copy banner blit)
 │   ├── fault-probe/           # Ring 3 isolation test probe (unauthorized I/O port #GP check)
 │   └── uam-probe/             # Ring 3 fail-fast Use-After-Move #PF test probe (M3 Zero-Copy)
-└── xtask/                     # Build automation, check-env, node builds, and QEMU oracle runner
+└── xtask/                     # Build automation, mkfs-bunko, node builds, and QEMU oracle runner
 ```
 
 ---
@@ -73,7 +78,7 @@ See [docs/ROADMAP.md](docs/ROADMAP.md) for concrete technical checklists and QEM
 | **M2** | `Shiori` Rings & Ring 3 Prototype *(✅)* | `SYSCALL`/`SYSRET`, scheduler, `ControlPage`, `PortRing`, `sys_sync`, 3-node loop (`kbd-ps2` → `router-demo` → `fb-console`), `shiori.h`. |
 | **M3** | MMU Move Semantics (Zero-Copy) *(✅)* | `PAGE_TRANSFER`, batching, `PCID`/`INVPCID`, cross-node 64 KiB ping-pong transfer + fail-fast `#PF` on sender use-after-move. |
 | **M4** | Librarian `Shisho` & `Kagami` *(✅)* | Graph supervisor `Shisho`, `*.satsu.toml` profiles, 5-phase live hot-swap, `Kagami` wiretap/tee & replay node. |
-| **M5** | Storage & 64-bit `BunkoFS` | PCI, `blk-virtio` / `blk-ram`, 64-bit `BunkoFS` (4 KiB blocks, extents, capability subtrees, `FsDelta` stream), `mkfs-bunko`. |
+| **M5** | Storage & 64-bit `BunkoFS` *(✅)* | PCI, `blk-virtio` / `blk-ram`, 64-bit `BunkoFS` (4 KiB blocks, extents, capability subtrees, `FsDelta` stream), `mkfs-bunko`. |
 | **M6** | Graph Shell `Yomi` | Bash-like ergonomics (history, `Tab`, variables, `*.yomi` scripts, redirections, coreutils) + native Patchbay commands (`wire`, `tap`, `swap`). |
 | **M7** | Config Editor `Fude` | `nano`-style console TUI editor (`^O`/`^X`/`^W`/`^K`/`^U`), UTF-8, `.satsu.toml` & `.yomi` highlighting over `BunkoFS`. |
 | **M8** | **First GUI (`Byobu` + `Sumi`)** | **M8a**: mouse/display drivers, Zero-Copy `Kami` surfaces, `Sumi` terminal. **M8b**: Leopard-inspired skeuomorphism, `Hondana` dock, configurable left/right rounded-triangle Japanese traffic-light buttons, Patchbay overlay. |
@@ -81,22 +86,25 @@ See [docs/ROADMAP.md](docs/ROADMAP.md) for concrete technical checklists and QEM
 
 ---
 
-## Quick Start (Current Stage: M4)
+## Quick Start (Current Stage: M5)
 
 ```powershell
 # Verify installed toolchain (Rust nightly, x86_64-unknown-none, QEMU/OVMF)
 cargo xtask check-env --require-qemu
 
-# Run host unit tests for ABI, Satsu parser, SPSC rings, and Zero-Copy page transfer helpers
+# Run host unit tests for ABI, Satsu parser, BunkoFS v1 engine, and SPSC/Zero-Copy helpers
 cargo test
 
-# Cross-compile the higher-half ELF64 kernel and Ring 3 Patchbay nodes (including Shisho & Kagami)
+# Generate a populated 64-bit BunkoFS v1 disk image (`target/bunko.img`)
+cargo xtask mkfs-bunko
+
+# Cross-compile the higher-half ELF64 kernel and all Ring 3 Patchbay nodes
 cargo xtask build-kernel
 cargo xtask build-nodes
 
-# Run headless QEMU M1–M4 self-test oracle (Ring 0, Shisho Satsu boot, Zero-Copy Move, 5-phase Hot-Swap, Kagami Replay)
+# Run headless QEMU M1–M5 self-test oracle (Ring 0, Shisho, Hot-Swap, Kagami, VirtIO-Blk & BunkoFS 256 KiB persistence)
 cargo xtask test
 
-# Boot interactively in QEMU via Shisho + configs/boot.satsu.toml
+# Boot interactively in QEMU via Shisho + configs/boot.satsu.toml + VirtIO-Blk bunko.img
 cargo xtask run
 ```

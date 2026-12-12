@@ -21,6 +21,7 @@ const CORE_NODES: &[&str] = &[
     "pci-bus",
     "blk-virtio",
     "blk-ram",
+    "bunko-fs",
     "kbd-ps2",
     "router-demo",
     "fb-console",
@@ -31,6 +32,7 @@ const TEST_NODES: &[&str] = &[
     "pci-bus",
     "blk-virtio",
     "blk-ram",
+    "bunko-fs",
     "kbd-ps2",
     "router-demo",
     "fb-console",
@@ -52,6 +54,10 @@ const REQUIRED_TEST_MARKERS: &[&str] = &[
     "[TEST] PASS: m2_ring3_pipeline",
     "[TEST] PASS: m4_hotswap_5phase",
     "[TEST] PASS: m4_kagami_wiretap_replay",
+    "[TEST] PASS: m5_pci_virtio_blk",
+    "[TEST] PASS: m5_bunkofs_subtree_cap",
+    "[TEST] PASS: m5_bunkofs_fsdelta",
+    "[TEST] PASS: m5_bunkofs_256k_persist",
     "[TEST] ALL PASSED",
 ];
 
@@ -91,7 +97,7 @@ fn print_usage() {
          \tcargo xtask build-nodes [--release]                   Build Ring 3 Patchbay node ELF64 binaries\n\
          \tcargo xtask mkfs-bunko [--output PATH] [--size-mb N]  Generate a populated 64-bit BunkoFS v1 disk image\n\
          \tcargo xtask run [--release]                           Boot Hon + Ring 3 nodes in QEMU (UEFI/Limine)\n\
-         \tcargo xtask test [--release]                          Run headless QEMU M1–M4 self-test oracle"
+         \tcargo xtask test [--release]                          Run headless QEMU M1–M5 self-test oracle"
     );
 }
 
@@ -529,7 +535,7 @@ fn cmd_test(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    println!("[INFO] Running headless QEMU M1–M4 self-test oracle (timeout 30s)...");
+    println!("[INFO] Running headless QEMU M1–M5 self-test oracle (timeout 30s)...");
     let outcome = match run_qemu(
         &root,
         &esp_dir,
@@ -585,7 +591,23 @@ fn cmd_test(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    println!("[OK] QEMU oracle verified all M1–M4 Ring 0, Ring 3 Zero-Copy & Shisho/Kagami self-tests!");
+    // Verify real VirtIO-Blk DMA persistence on the host disk image after VM shutdown!
+    let mut expected_256k = vec![0u8; 256 * 1024];
+    for (i, b) in expected_256k.iter_mut().enumerate() {
+        *b = ((i * 37 + (i >> 8) * 13) & 0xFF) as u8;
+    }
+    let expected_crc = tsundoku_bunkofs::crc32c(&expected_256k);
+    if let Err(msg) =
+        bunko::verify_image_file(&bunko_img, "/home/user/bench256k.bin", 262_144, expected_crc)
+    {
+        eprintln!("[FAIL] Host-side BunkoFS disk persistence check failed: {msg}");
+        return ExitCode::FAILURE;
+    }
+    println!(
+        "[OK] Host verified persisted /home/user/bench256k.bin on VirtIO-Blk disk (256 KiB, CRC32C=0x{expected_crc:08X})"
+    );
+
+    println!("[OK] QEMU oracle verified all M1–M5 Ring 0, Ring 3 Zero-Copy, Shisho/Kagami & BunkoFS tests!");
     ExitCode::SUCCESS
 }
 

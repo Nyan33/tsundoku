@@ -1,0 +1,11 @@
+[package]
+name = "bunko-fs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Tsundoku OS Ring 3 64-bit capability-isolated BunkoFS v1 server node"
+
+[dependencies]
+tsundoku-bunkofs.workspace = true
+tsundoku-node.workspace = true

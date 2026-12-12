@@ -1,0 +1,500 @@
+#![no_std]
+#![no_main]
+
+//! Ring 3 64-bit **BunkoFS v1** filesystem server node (`bunko-fs`).
+//!
+//! Port layout:
+//! - Slot 0 (out): `schema::BLK_IO_V1` requests to block driver (`blk-virtio` / `blk-ram`)
+//! - Slot 1 (in):  `schema::BLK_IO_V1` replies from block driver
+//! - Slot 2 (in):  `schema::FS_RPC_V1` requests from client (inline RPC or Zero-Copy `PAGE_TRANSFER`)
+//! - Slot 3 (out): `schema::FS_RPC_V1` replies to client (inline `FsRpcReply` or Zero-Copy `PAGE_TRANSFER`)
+//! - Slot 4 (out): optional `schema::FS_DELTA_V1` filesystem change stream (`Created`/`Modified`/`Deleted`/`Renamed`)
+
+use core::mem::MaybeUninit;
+use core::panic::PanicInfo;
+
+use tsundoku_bunkofs::{BLOCK_SIZE, BlockDevice, BunkoError, BunkoFs, DirEntry, SubtreeCap};
+use tsundoku_node::{
+    AbiError, BlkIoOp, BlkIoPageMeta, BlkIoReply, BlkIoRequest, ControlPage, ControlPageClient,
+    FsDeltaEvent, FsDeltaKind, FsRpcOp, FsRpcPageMeta, FsRpcReply, FsRpcRequest, MsgFlags, MsgSlot,
+    NodeLoop, OwnedPagePool, OwnedPageSpan, PAGE_SIZE, PagePerms, RingReader, RingWriter,
+    SyncFlags, WaitMask, schema, send_pages, sys_debug_log,
+};
+
+struct PortBlockDev {
+    client: ControlPageClient,
+    blk_out: RingWriter,
+    blk_in: RingReader,
+    io_page: Option<OwnedPageSpan>,
+    total_blocks: u64,
+    next_req_id: u32,
+}
+
+impl PortBlockDev {
+    fn new(
+        client: ControlPageClient,
+        blk_out: RingWriter,
+        blk_in: RingReader,
+        io_page: OwnedPageSpan,
+    ) -> Result<Self, BunkoError> {
+        let mut dev = Self {
+            client,
+            blk_out,
+            blk_in,
+            io_page: Some(io_page),
+            total_blocks: 0,
+            next_req_id: 1,
+        };
+        dev.total_blocks = dev.identify()?;
+        Ok(dev)
+    }
+
+    fn alloc_req_id(&mut self) -> u32 {
+        let id = self.next_req_id;
+        self.next_req_id = self.next_req_id.wrapping_add(1).max(1);
+        id
+    }
+
+    fn wait_blk_slot(&mut self) -> MsgSlot {
+        let wait_mask = WaitMask::bit(1).unwrap();
+        loop {
+            if let Ok(slot) = self.blk_in.try_pop() {
+                return slot;
+            }
+            let _ = self
+                .client
+                .sync(wait_mask, SyncFlags::WAIT_ANY, 20_000_000);
+        }
+    }
+
+    fn push_blk_inline(&mut self, slot: MsgSlot) -> Result<(), BunkoError> {
+        loop {
+            match self.blk_out.try_push(slot) {
+                Ok(()) => {
+                    self.client.mark_notify(0);
+                    let _ = self.client.flush_notifications();
+                    return Ok(());
+                }
+                Err(AbiError::BufferFull | AbiError::PortPaused) => {
+                    let _ = self.client.sync(WaitMask::EMPTY, SyncFlags::empty(), 2_000_000);
+                }
+                Err(_) => return Err(BunkoError::IoError),
+            }
+        }
+    }
+
+    fn identify(&mut self) -> Result<u64, BunkoError> {
+        let req_id = self.alloc_req_id();
+        let req = BlkIoRequest {
+            req_id,
+            op: BlkIoOp::Identify as u16,
+            block_count: 0,
+            lba: 0,
+            flags: 0,
+        };
+        let seq = self.blk_out.next_seq();
+        let slot = req.to_msg_slot(seq).map_err(|_| BunkoError::IoError)?;
+        self.push_blk_inline(slot)?;
+
+        let rslot = self.wait_blk_slot();
+        let rep = BlkIoReply::from_msg_slot(&rslot).ok_or(BunkoError::IoError)?;
+        if rep.status != 0 || rep.value == 0 {
+            return Err(BunkoError::IoError);
+        }
+        Ok(rep.value)
+    }
+}
+
+impl BlockDevice for PortBlockDev {
+    fn total_blocks(&self) -> u64 {
+        self.total_blocks
+    }
+
+    fn read_block(&mut self, lba: u64, buf: &mut [u8; BLOCK_SIZE]) -> Result<(), BunkoError> {
+        let span = self.io_page.take().ok_or(BunkoError::IoError)?;
+        let req_id = self.alloc_req_id();
+        let meta = BlkIoPageMeta {
+            req_id,
+            op: BlkIoOp::Read as u16,
+            status: 0,
+            lba,
+        };
+
+        send_pages(
+            &self.client,
+            &mut self.blk_out,
+            0,
+            schema::BLK_IO_V1,
+            span,
+            0,
+            PagePerms::READ | PagePerms::WRITE,
+            &meta.to_bytes(),
+        )
+        .map_err(|_| BunkoError::IoError)?;
+
+        let rslot = self.wait_blk_slot();
+        let desc = rslot.as_page_transfer().ok_or(BunkoError::IoError)?;
+        let rmeta = BlkIoPageMeta::from_bytes(&desc.inline_meta);
+        let returned = OwnedPageSpan {
+            vaddr: desc.dst_hint_vaddr,
+            page_count: desc.page_count,
+        };
+        if rmeta.status == 0 && returned.vaddr != 0 {
+            let src = unsafe { returned.as_slice() };
+            buf.copy_from_slice(&src[..BLOCK_SIZE]);
+        }
+        self.io_page = Some(returned);
+        if rmeta.status != 0 {
+            return Err(BunkoError::IoError);
+        }
+        Ok(())
+    }
+
+    fn write_block(&mut self, lba: u64, buf: &[u8; BLOCK_SIZE]) -> Result<(), BunkoError> {
+        let mut span = self.io_page.take().ok_or(BunkoError::IoError)?;
+        unsafe {
+            let dst = span.as_mut_slice();
+            dst[..BLOCK_SIZE].copy_from_slice(buf);
+        }
+
+        let req_id = self.alloc_req_id();
+        let meta = BlkIoPageMeta {
+            req_id,
+            op: BlkIoOp::Write as u16,
+            status: 0,
+            lba,
+        };
+
+        send_pages(
+            &self.client,
+            &mut self.blk_out,
+            0,
+            schema::BLK_IO_V1,
+            span,
+            0,
+            PagePerms::READ | PagePerms::WRITE,
+            &meta.to_bytes(),
+        )
+        .map_err(|_| BunkoError::IoError)?;
+
+        let rslot = self.wait_blk_slot();
+        let desc = rslot.as_page_transfer().ok_or(BunkoError::IoError)?;
+        let rmeta = BlkIoPageMeta::from_bytes(&desc.inline_meta);
+        self.io_page = Some(OwnedPageSpan {
+            vaddr: desc.dst_hint_vaddr,
+            page_count: desc.page_count,
+        });
+        if rmeta.status != 0 {
+            return Err(BunkoError::IoError);
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<(), BunkoError> {
+        let req_id = self.alloc_req_id();
+        let req = BlkIoRequest {
+            req_id,
+            op: BlkIoOp::Flush as u16,
+            block_count: 0,
+            lba: 0,
+            flags: 0,
+        };
+        let seq = self.blk_out.next_seq();
+        let slot = req.to_msg_slot(seq).map_err(|_| BunkoError::IoError)?;
+        self.push_blk_inline(slot)?;
+
+        let rslot = self.wait_blk_slot();
+        let rep = BlkIoReply::from_msg_slot(&rslot).ok_or(BunkoError::IoError)?;
+        if rep.status != 0 {
+            return Err(BunkoError::IoError);
+        }
+        Ok(())
+    }
+}
+
+static mut FS_STORAGE: MaybeUninit<BunkoFs<PortBlockDev>> = MaybeUninit::uninit();
+
+fn push_slot_blocking(
+    client: &ControlPageClient,
+    out: &mut RingWriter,
+    out_slot: u8,
+    slot: MsgSlot,
+) {
+    loop {
+        match out.try_push(slot) {
+            Ok(()) => {
+                client.mark_notify(out_slot);
+                let _ = client.flush_notifications();
+                return;
+            }
+            Err(AbiError::BufferFull | AbiError::PortPaused) => {
+                let _ = client.sync(WaitMask::EMPTY, SyncFlags::empty(), 2_000_000);
+            }
+            Err(_) => return,
+        }
+    }
+}
+
+fn emit_delta(
+    client: &ControlPageClient,
+    delta_out: &mut Option<RingWriter>,
+    kind: FsDeltaKind,
+    inode_id: u64,
+    size: u64,
+    name: &str,
+) {
+    if delta_out.is_none() {
+        *delta_out = client.open_writer(4);
+    }
+    if let Some(writer) = delta_out.as_mut() {
+        let ev = FsDeltaEvent::new(kind, inode_id, size, name);
+        let seq = writer.next_seq();
+        if let Ok(slot) = ev.to_msg_slot(seq) {
+            push_slot_blocking(client, writer, 4, slot);
+        }
+    }
+}
+
+fn reply_ok(req_id: u32, inode_id: u64, size: u64, mode_flags: u64) -> FsRpcReply {
+    FsRpcReply {
+        req_id,
+        status: 0,
+        inode_id,
+        size,
+        mode_flags,
+        extra: [0; 16],
+    }
+}
+
+fn reply_err(req_id: u32, err: BunkoError) -> FsRpcReply {
+    FsRpcReply {
+        req_id,
+        status: err.to_status(),
+        inode_id: 0,
+        size: 0,
+        mode_flags: 0,
+        extra: [0; 16],
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn _start(cp_ptr: *const ControlPage) -> ! {
+    let client = unsafe { ControlPageClient::from_raw(cp_ptr) }.expect("valid ControlPage");
+    let blk_out = client.wait_open_writer(0);
+    let blk_in = client.wait_open_reader(1);
+    let mut rpc_in = client.wait_open_reader(2);
+    let mut rpc_out = client.wait_open_writer(3);
+    let mut delta_out = client.open_writer(4);
+
+    let mut pool = OwnedPagePool::from_control_page(&client).expect("bunko-fs owned page arena");
+    let io_page = pool.take_span(1).expect("1-page block I/O buffer");
+
+    let dev_client = unsafe { ControlPageClient::from_raw(cp_ptr) }.expect("valid ControlPage");
+    let dev = PortBlockDev::new(dev_client, blk_out, blk_in, io_page).expect("blk-virtio identify");
+    let fs_instance = BunkoFs::mount(dev).expect("mount BunkoFS v1 volume");
+
+    // Store BunkoFs in static memory to keep Ring 3 stack usage tiny in debug builds.
+    let fs: &mut BunkoFs<PortBlockDev> = unsafe {
+        let ptr = &raw mut FS_STORAGE;
+        (*ptr).write(fs_instance);
+        (*ptr).assume_init_mut()
+    };
+
+    sys_debug_log("M5_BUNKOFS_MOUNTED");
+
+    // Active capability subtree for slot 2/3 client (can be narrowed via `MountSubtree`).
+    let mut active_cap = SubtreeCap::ROOT_RW;
+    let mut last_opened_name = [0u8; 28];
+    let mut last_opened_len: usize = 0;
+    let mut tick_ns: u64 = 1_000;
+
+    let wait_mask = WaitMask::bit(2).unwrap();
+    let node_loop = NodeLoop::new(64);
+
+    loop {
+        while let Ok(slot) = rpc_in.try_pop() {
+            if slot.schema_id != schema::FS_RPC_V1 {
+                continue;
+            }
+            tick_ns = tick_ns.wrapping_add(1);
+
+            if slot.flags.contains(MsgFlags::PAGE_TRANSFER) {
+                let Some(desc) = slot.as_page_transfer() else {
+                    continue;
+                };
+                let meta = FsRpcPageMeta::from_bytes(&desc.inline_meta);
+                let mut span = OwnedPageSpan {
+                    vaddr: desc.dst_hint_vaddr,
+                    page_count: desc.page_count,
+                };
+                let max_bytes = (span.page_count as usize) * PAGE_SIZE;
+                let req_bytes = (meta.byte_len as usize).min(max_bytes);
+
+                let (status, out_len) = match FsRpcOp::from_u16(meta.op) {
+                    Some(FsRpcOp::Write) => {
+                        if active_cap.readonly {
+                            (BunkoError::ReadOnly.to_status() as i16, 0u32)
+                        } else {
+                            let data = unsafe { &span.as_slice()[..req_bytes] };
+                            match fs.write_inode_bytes(u64::from(meta.inode_id), 0, data, tick_ns) {
+                                Ok(written) => {
+                                    let name = core::str::from_utf8(
+                                        &last_opened_name[..last_opened_len],
+                                    )
+                                    .unwrap_or("file");
+                                    emit_delta(
+                                        &client,
+                                        &mut delta_out,
+                                        FsDeltaKind::Modified,
+                                        u64::from(meta.inode_id),
+                                        written as u64,
+                                        name,
+                                    );
+                                    (0i16, written as u32)
+                                }
+                                Err(e) => (e.to_status() as i16, 0u32),
+                            }
+                        }
+                    }
+                    Some(FsRpcOp::Read) => {
+                        let dst = unsafe { &mut span.as_mut_slice()[..req_bytes] };
+                        match fs.read_inode_bytes(u64::from(meta.inode_id), 0, dst) {
+                            Ok(nread) => (0i16, nread as u32),
+                            Err(e) => (e.to_status() as i16, 0u32),
+                        }
+                    }
+                    _ => (BunkoError::InvalidPath.to_status() as i16, 0u32),
+                };
+
+                let rmeta = FsRpcPageMeta {
+                    req_id: meta.req_id,
+                    op: meta.op,
+                    status,
+                    inode_id: meta.inode_id,
+                    byte_len: out_len,
+                };
+                let _ = send_pages(
+                    &client,
+                    &mut rpc_out,
+                    3,
+                    schema::FS_RPC_V1,
+                    span,
+                    0,
+                    PagePerms::READ | PagePerms::WRITE,
+                    &rmeta.to_bytes(),
+                );
+            } else if let Some(req) = FsRpcRequest::from_msg_slot(&slot) {
+                let path = req.path_str().unwrap_or("");
+                let reply = match FsRpcOp::from_u16(req.op) {
+                    Some(FsRpcOp::MountSubtree) => {
+                        let ro = (req.flags & FsRpcRequest::FLAG_READONLY) != 0;
+                        match fs.derive_subtree(active_cap, path, ro) {
+                            Ok(new_cap) => {
+                                active_cap = new_cap;
+                                reply_ok(req.req_id, new_cap.root_inode, 0, u64::from(ro))
+                            }
+                            Err(e) => reply_err(req.req_id, e),
+                        }
+                    }
+                    Some(FsRpcOp::Open) => {
+                        let create = (req.flags & FsRpcRequest::FLAG_CREATE) != 0;
+                        let truncate = (req.flags & FsRpcRequest::FLAG_TRUNCATE) != 0;
+                        match fs.open(active_cap, path, create, truncate, tick_ns) {
+                            Ok((id, was_created)) => {
+                                let pbytes = path.as_bytes();
+                                let take = pbytes.len().min(last_opened_name.len());
+                                last_opened_name[..take].copy_from_slice(&pbytes[..take]);
+                                last_opened_len = take;
+                                if was_created {
+                                    emit_delta(
+                                        &client,
+                                        &mut delta_out,
+                                        FsDeltaKind::Created,
+                                        id,
+                                        0,
+                                        path,
+                                    );
+                                }
+                                let size = fs.stat_inode(id).map_or(0, |s| s.size);
+                                reply_ok(req.req_id, id, size, 1)
+                            }
+                            Err(e) => reply_err(req.req_id, e),
+                        }
+                    }
+                    Some(FsRpcOp::Stat) => match fs.stat(active_cap, path) {
+                        Ok(st) => reply_ok(req.req_id, st.inode_id, st.size, st.mode_flags),
+                        Err(e) => reply_err(req.req_id, e),
+                    },
+                    Some(FsRpcOp::Mkdir) => match fs.mkdir(active_cap, path, tick_ns) {
+                        Ok(id) => {
+                            emit_delta(&client, &mut delta_out, FsDeltaKind::Created, id, 0, path);
+                            reply_ok(req.req_id, id, 0, 2)
+                        }
+                        Err(e) => reply_err(req.req_id, e),
+                    },
+                    Some(FsRpcOp::Unlink) => match fs.unlink(active_cap, path, tick_ns) {
+                        Ok(id) => {
+                            emit_delta(&client, &mut delta_out, FsDeltaKind::Deleted, id, 0, path);
+                            reply_ok(req.req_id, id, 0, 0)
+                        }
+                        Err(e) => reply_err(req.req_id, e),
+                    },
+                    Some(FsRpcOp::Rename) => {
+                        if let Some((old_p, new_p)) = path.split_once(':') {
+                            match fs.rename(active_cap, old_p, new_p, tick_ns) {
+                                Ok(id) => {
+                                    emit_delta(
+                                        &client,
+                                        &mut delta_out,
+                                        FsDeltaKind::Renamed,
+                                        id,
+                                        0,
+                                        new_p,
+                                    );
+                                    reply_ok(req.req_id, id, 0, 0)
+                                }
+                                Err(e) => reply_err(req.req_id, e),
+                            }
+                        } else {
+                            reply_err(req.req_id, BunkoError::InvalidPath)
+                        }
+                    }
+                    Some(FsRpcOp::ReadDir) => {
+                        let mut entries = [DirEntry::ZEROED; 8];
+                        match fs.readdir(active_cap, path, &mut entries) {
+                            Ok(count) => {
+                                let mut rep = reply_ok(req.req_id, 0, count as u64, 2);
+                                if count > 0 {
+                                    let nlen = (entries[0].name_len as usize).min(16);
+                                    rep.extra[..nlen].copy_from_slice(&entries[0].name[..nlen]);
+                                }
+                                rep
+                            }
+                            Err(e) => reply_err(req.req_id, e),
+                        }
+                    }
+                    Some(FsRpcOp::Sync) => match fs.sync() {
+                        Ok(()) => reply_ok(req.req_id, 0, fs.superblock().generation, 0),
+                        Err(e) => reply_err(req.req_id, e),
+                    },
+                    _ => reply_err(req.req_id, BunkoError::InvalidPath),
+                };
+
+                let seq = rpc_out.next_seq();
+                if let Ok(rslot) = reply.to_msg_slot(seq) {
+                    push_slot_blocking(&client, &mut rpc_out, 3, rslot);
+                }
+            }
+        }
+
+        let _ = node_loop.wait_or_poll(&client, wait_mask, u64::MAX, || rpc_in.available() > 0);
+    }
+}
+
+#[panic_handler]
+fn panic(_info: &PanicInfo) -> ! {
+    sys_debug_log("bunko-fs panic");
+    loop {
+        core::hint::spin_loop();
+    }
+}
