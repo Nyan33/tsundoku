@@ -1,4 +1,4 @@
-//! 64-bit Interrupt Descriptor Table (IDT) and CPU exception / LAPIC vector handlers.
+//! 64-bit Interrupt Descriptor Table (IDT) and CPU exception / LAPIC / IRQ1 vector handlers.
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -11,10 +11,12 @@ use super::debug_exit::{QemuExitCode, exit_qemu};
 use super::gdt::{DOUBLE_FAULT_IST_INDEX, PAGE_FAULT_IST_INDEX};
 
 pub const LAPIC_TIMER_VECTOR: u8 = 0x30;
+pub const IRQ1_VECTOR: u8 = 0x31;
 pub const LAPIC_SPURIOUS_VECTOR: u8 = 0xFF;
 
 pub static BREAKPOINT_HIT: AtomicBool = AtomicBool::new(false);
 pub static TIMER_TICKS: AtomicU64 = AtomicU64::new(0);
+pub static USER_FAULT_KILLS: AtomicU64 = AtomicU64::new(0);
 
 static IDT: Once<InterruptDescriptorTable> = Once::new();
 
@@ -39,11 +41,43 @@ pub fn init() {
         }
 
         idt[LAPIC_TIMER_VECTOR].set_handler_fn(lapic_timer_handler);
+        idt[IRQ1_VECTOR].set_handler_fn(irq1_handler);
         idt[LAPIC_SPURIOUS_VECTOR].set_handler_fn(lapic_spurious_handler);
         idt
     });
 
     idt.load();
+}
+
+#[inline]
+fn is_from_ring3(stack_frame: &InterruptStackFrame) -> bool {
+    (stack_frame.code_segment.0 & 0b11) == 3
+}
+
+fn kill_faulting_ring3(exc_name: &str, rip: u64, err: u64, cr2: Option<u64>) -> ! {
+    let node = crate::sched::current_node_name();
+    let kills = USER_FAULT_KILLS.fetch_add(1, Ordering::SeqCst) + 1;
+    if let Some(addr) = cr2 {
+        crate::kprintln!(
+            "[FAULT] Ring 3 node '{}' killed on {} (rip={:#x}, err={:#x}, cr2={:#x}, total_kills={})",
+            node,
+            exc_name,
+            rip,
+            err,
+            addr,
+            kills
+        );
+    } else {
+        crate::kprintln!(
+            "[FAULT] Ring 3 node '{}' killed on {} (rip={:#x}, err={:#x}, total_kills={})",
+            node,
+            exc_name,
+            rip,
+            err,
+            kills
+        );
+    }
+    crate::sched::kill_current_user_task();
 }
 
 fn abort_or_halt() -> ! {
@@ -55,6 +89,9 @@ fn abort_or_halt() -> ! {
 }
 
 extern "x86-interrupt" fn divide_error_handler(stack_frame: InterruptStackFrame) {
+    if is_from_ring3(&stack_frame) {
+        kill_faulting_ring3("#DE", stack_frame.instruction_pointer.as_u64(), 0, None);
+    }
     crate::kpanic_println!("\n[EXC] #DE Divide Error\n{:#?}", stack_frame);
     abort_or_halt();
 }
@@ -69,6 +106,9 @@ extern "x86-interrupt" fn breakpoint_handler(stack_frame: InterruptStackFrame) {
 }
 
 extern "x86-interrupt" fn invalid_opcode_handler(stack_frame: InterruptStackFrame) {
+    if is_from_ring3(&stack_frame) {
+        kill_faulting_ring3("#UD", stack_frame.instruction_pointer.as_u64(), 0, None);
+    }
     crate::kpanic_println!("\n[EXC] #UD Invalid Opcode\n{:#?}", stack_frame);
     abort_or_halt();
 }
@@ -77,6 +117,14 @@ extern "x86-interrupt" fn general_protection_fault_handler(
     stack_frame: InterruptStackFrame,
     error_code: u64,
 ) {
+    if is_from_ring3(&stack_frame) {
+        kill_faulting_ring3(
+            "#GP",
+            stack_frame.instruction_pointer.as_u64(),
+            error_code,
+            None,
+        );
+    }
     crate::kpanic_println!(
         "\n[EXC] #GP General Protection Fault (err={:#x})\n{:#?}",
         error_code,
@@ -102,6 +150,14 @@ extern "x86-interrupt" fn page_fault_handler(
     error_code: PageFaultErrorCode,
 ) {
     let fault_addr = Cr2::read_raw();
+    if is_from_ring3(&stack_frame) {
+        kill_faulting_ring3(
+            "#PF",
+            stack_frame.instruction_pointer.as_u64(),
+            error_code.bits(),
+            Some(fault_addr),
+        );
+    }
     crate::kpanic_println!(
         "\n[EXC] #PF Page Fault at CR2={:#x} (err={:?})\n{:#?}",
         fault_addr,
@@ -112,7 +168,13 @@ extern "x86-interrupt" fn page_fault_handler(
 }
 
 extern "x86-interrupt" fn lapic_timer_handler(_stack_frame: InterruptStackFrame) {
-    TIMER_TICKS.fetch_add(1, Ordering::Relaxed);
+    let ticks = TIMER_TICKS.fetch_add(1, Ordering::Relaxed) + 1;
+    super::apic::eoi();
+    crate::sched::on_timer_tick(ticks);
+}
+
+extern "x86-interrupt" fn irq1_handler(_stack_frame: InterruptStackFrame) {
+    crate::ipc::deliver_irq(1, None);
     super::apic::eoi();
 }
 

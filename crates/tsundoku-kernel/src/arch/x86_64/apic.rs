@@ -6,7 +6,7 @@ use x86_64::PhysAddr;
 use x86_64::instructions::port::Port;
 use x86_64::registers::model_specific::Msr;
 
-use super::idt::{LAPIC_SPURIOUS_VECTOR, LAPIC_TIMER_VECTOR, TIMER_TICKS};
+use super::idt::{IRQ1_VECTOR, LAPIC_SPURIOUS_VECTOR, LAPIC_TIMER_VECTOR, TIMER_TICKS};
 use crate::hal;
 use crate::mm::vmm;
 
@@ -29,8 +29,10 @@ const TIMER_DIV_16: u32 = 0x3;
 
 const PIT_TICKS_10MS: u16 = 11_932; // 1.193182 MHz * 0.01s
 const DEFAULT_FALLBACK_TICKS: u32 = 100_000;
+const IOAPIC_DEFAULT_PHYS: u64 = 0xFEC0_0000;
 
 static LAPIC_VIRT_BASE: AtomicU64 = AtomicU64::new(0);
+static IOAPIC_VIRT_BASE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Copy, Clone, Debug)]
 pub struct ApicInfo {
@@ -88,11 +90,43 @@ pub fn eoi() {
     }
 }
 
-/// Returns the number of LAPIC timer ticks observed since boot.
+/// Returns the number of LAPIC timer ticks observed since boot (100 Hz = 10 ms per tick).
 #[allow(dead_code)]
 #[inline]
 pub fn ticks() -> u64 {
     TIMER_TICKS.load(Ordering::Relaxed)
+}
+
+/// Returns approximate monotonic time in nanoseconds derived from the 100 Hz LAPIC timer.
+#[inline]
+pub fn monotonic_ns() -> u64 {
+    ticks().saturating_mul(10_000_000)
+}
+
+/// Routes PS/2 Keyboard IRQ1 (GSI 1) through the IOAPIC to `IRQ1_VECTOR` on BSP LAPIC 0.
+pub fn init_ioapic_irq1() -> Result<(), &'static str> {
+    let virt = vmm::map_mmio_page(PhysAddr::new(IOAPIC_DEFAULT_PHYS))?.as_u64();
+    IOAPIC_VIRT_BASE.store(virt, Ordering::Release);
+
+    // Redirection table entry for GSI 1 lives at register indices 0x12 (low) and 0x13 (high).
+    // Edge-triggered, active-high, physical destination LAPIC ID 0, unmasked.
+    ioapic_write(0x13, 0);
+    ioapic_write(0x12, u32::from(IRQ1_VECTOR));
+    Ok(())
+}
+
+fn ioapic_write(reg: u32, value: u32) {
+    let base = IOAPIC_VIRT_BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return;
+    }
+    let regsel = base as *mut u32;
+    let iowin = (base + 0x10) as *mut u32;
+    // SAFETY: `base` points to the mapped uncacheable 4 KiB IOAPIC MMIO page.
+    unsafe {
+        regsel.write_volatile(reg);
+        iowin.write_volatile(value);
+    }
 }
 
 fn disable_legacy_pic() {

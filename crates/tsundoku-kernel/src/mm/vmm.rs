@@ -1,8 +1,8 @@
-//! Virtual Memory Manager (VMM): 4-level paging over Limine HHDM and optional PCID.
+//! Virtual Memory Manager (VMM): 4-level paging over Limine HHDM, PCID, and Ring 3 AddressSpace.
 
 use spin::Mutex;
 use tsundoku_abi::PAGE_SIZE;
-use x86_64::registers::control::{Cr3, Cr4, Cr4Flags};
+use x86_64::registers::control::{Cr3, Cr3Flags, Cr4, Cr4Flags};
 use x86_64::structures::paging::{
     Mapper, OffsetPageTable, Page, PageTable, PageTableFlags, PhysFrame, Size4KiB, Translate,
 };
@@ -16,12 +16,129 @@ const MMIO_WINDOW_BASE: u64 = 0xffff_b000_0000_0000;
 #[allow(dead_code)]
 struct VmmState {
     mapper: OffsetPageTable<'static>,
+    kernel_pml4: PhysFrame<Size4KiB>,
     hhdm_offset: u64,
     mmio_next_virt: u64,
     pcid_enabled: bool,
 }
 
 static VMM: Mutex<Option<VmmState>> = Mutex::new(None);
+
+/// Isolated 64-bit Ring 3 address space (own lower-half PML4[0..256], shared kernel upper-half).
+#[derive(Copy, Clone, Debug)]
+pub struct AddressSpace {
+    pml4_frame: PhysFrame<Size4KiB>,
+}
+
+impl AddressSpace {
+    /// Allocates a new user PML4 sharing the kernel higher-half (`256..512`) with clean lower-half.
+    pub fn new_user() -> Result<Self, &'static str> {
+        let pml4_frame = pmm::alloc_zeroed_frame().ok_or("out of memory for user PML4")?;
+        hal::without_interrupts(|| {
+            let guard = VMM.lock();
+            let state = guard.as_ref().ok_or("VMM not initialized")?;
+            let hhdm = state.hhdm_offset;
+
+            // SAFETY: Both `kernel_pml4` and `pml4_frame` are valid 4 KiB page tables mapped via HHDM.
+            unsafe {
+                let src = table_from_frame(hhdm, state.kernel_pml4);
+                let dst = table_mut_from_frame(hhdm, pml4_frame);
+                for idx in 256..512 {
+                    dst[idx] = src[idx].clone();
+                }
+            }
+            Ok(Self { pml4_frame })
+        })
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub fn pml4_frame(&self) -> PhysFrame<Size4KiB> {
+        self.pml4_frame
+    }
+
+    /// Maps a 4 KiB physical frame into lower-half Ring 3 virtual address `vaddr`.
+    pub fn map_user_page(
+        &self,
+        vaddr: VirtAddr,
+        frame: PhysFrame<Size4KiB>,
+        leaf_flags: PageTableFlags,
+    ) -> Result<(), &'static str> {
+        if vaddr.as_u64() >= 0x0000_8000_0000_0000 {
+            return Err("user mapping virtual address must be in lower half");
+        }
+        let page = Page::<Size4KiB>::from_start_address(vaddr)
+            .map_err(|_| "unaligned user virtual address")?;
+        let flags = leaf_flags | PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
+        let parent_flags =
+            PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::USER_ACCESSIBLE;
+
+        let hhdm = pmm::hhdm_offset();
+        hal::without_interrupts(|| {
+            // SAFETY: `self.pml4_frame` is a valid PML4 mapped via HHDM.
+            let mut mapper = unsafe {
+                let p4 = table_mut_from_frame(hhdm, self.pml4_frame);
+                OffsetPageTable::new(p4, VirtAddr::new(hhdm))
+            };
+            let mut alloc = PmmFrameAllocator;
+            // SAFETY: Page is in user lower half and caller supplies valid frame & W^X flags.
+            let flush = unsafe {
+                mapper.map_to_with_table_flags(page, frame, flags, parent_flags, &mut alloc)
+            }
+            .map_err(|_| "AddressSpace::map_user_page failed")?;
+            flush.ignore(); // Address space is not necessarily active on CR3 yet.
+            Ok(())
+        })
+    }
+
+    /// Maps a contiguous physical MMIO region (e.g. framebuffer) into Ring 3 with `WRITE_THROUGH`.
+    pub fn map_user_mmio_range(
+        &self,
+        vaddr_base: u64,
+        phys_base: u64,
+        size: usize,
+    ) -> Result<(), &'static str> {
+        let aligned_phys = phys_base & !(PAGE_SIZE as u64 - 1);
+        let page_count = size.div_ceil(PAGE_SIZE);
+        let flags = PageTableFlags::WRITABLE
+            | PageTableFlags::WRITE_THROUGH
+            | PageTableFlags::NO_EXECUTE;
+
+        for i in 0..page_count {
+            let offset = (i * PAGE_SIZE) as u64;
+            let frame = PhysFrame::containing_address(PhysAddr::new(aligned_phys + offset));
+            self.map_user_page(VirtAddr::new(vaddr_base + offset), frame, flags)?;
+        }
+        Ok(())
+    }
+
+    /// Loads this address space's PML4 into `CR3`.
+    #[inline]
+    pub fn switch_to(&self) {
+        let (cur, _) = Cr3::read_raw();
+        if cur != self.pml4_frame {
+            // SAFETY: `self.pml4_frame` shares kernel higher-half mappings identically.
+            unsafe {
+                Cr3::write(self.pml4_frame, Cr3Flags::empty());
+            }
+        }
+    }
+}
+
+/// Switches `CR3` back to the primary kernel PML4.
+#[inline]
+pub fn switch_to_kernel_space() {
+    let kernel_pml4 = hal::without_interrupts(|| VMM.lock().as_ref().map(|s| s.kernel_pml4));
+    if let Some(frame) = kernel_pml4 {
+        let (cur, _) = Cr3::read_raw();
+        if cur != frame {
+            // SAFETY: `kernel_pml4` is the canonical Ring 0 page table root.
+            unsafe {
+                Cr3::write(frame, Cr3Flags::empty());
+            }
+        }
+    }
+}
 
 /// Initializes the VMM over the active CR3 hierarchy and enables PCID if supported.
 pub fn init(hhdm_offset: u64) -> bool {
@@ -46,6 +163,7 @@ pub fn init(hhdm_offset: u64) -> bool {
     hal::without_interrupts(|| {
         *VMM.lock() = Some(VmmState {
             mapper,
+            kernel_pml4: l4_frame,
             hhdm_offset,
             mmio_next_virt: MMIO_WINDOW_BASE,
             pcid_enabled,
@@ -114,7 +232,8 @@ pub fn mark_active_page_tables_pinned() -> usize {
 
         // Pin active kernel stack region around RSP (256 KiB below .. 8 KiB above).
         let stack_start = rsp.saturating_sub(256 * 1024) & !(PAGE_SIZE as u64 - 1);
-        let stack_end = (rsp.saturating_add(8 * 1024) + PAGE_SIZE as u64 - 1) & !(PAGE_SIZE as u64 - 1);
+        let stack_end =
+            (rsp.saturating_add(8 * 1024) + PAGE_SIZE as u64 - 1) & !(PAGE_SIZE as u64 - 1);
         let mut vaddr = stack_start;
         while vaddr < stack_end {
             if let Some(paddr) = state.mapper.translate_addr(VirtAddr::new(vaddr)) {
@@ -128,7 +247,7 @@ pub fn mark_active_page_tables_pinned() -> usize {
     })
 }
 
-/// Maps a 4 KiB virtual page to `frame` with `flags` and flushes TLB.
+/// Maps a 4 KiB virtual page into the kernel PML4 and flushes TLB.
 pub fn map_page(
     vaddr: VirtAddr,
     frame: PhysFrame<Size4KiB>,
@@ -147,7 +266,7 @@ pub fn map_page(
     })
 }
 
-/// Unmaps a 4 KiB virtual page, flushes TLB, and returns its physical frame.
+/// Unmaps a 4 KiB virtual page from the kernel PML4, flushes TLB, and returns its physical frame.
 #[allow(dead_code)]
 pub fn unmap_page(vaddr: VirtAddr) -> Result<PhysFrame<Size4KiB>, &'static str> {
     let page = Page::<Size4KiB>::from_start_address(vaddr).map_err(|_| "unaligned virtual addr")?;
@@ -160,7 +279,7 @@ pub fn unmap_page(vaddr: VirtAddr) -> Result<PhysFrame<Size4KiB>, &'static str> 
     })
 }
 
-/// Translates a virtual address to its mapped physical address.
+/// Translates a virtual address in the kernel PML4 to its mapped physical address.
 #[allow(dead_code)]
 pub fn translate(vaddr: VirtAddr) -> Option<PhysAddr> {
     hal::without_interrupts(|| {
@@ -200,9 +319,7 @@ pub fn map_mmio_page(phys: PhysAddr) -> Result<VirtAddr, &'static str> {
 /// Returns `true` if `CR4.PCIDE` was successfully enabled.
 #[allow(dead_code)]
 pub fn pcid_enabled() -> bool {
-    hal::without_interrupts(|| {
-        VMM.lock().as_ref().is_some_and(|state| state.pcid_enabled)
-    })
+    hal::without_interrupts(|| VMM.lock().as_ref().is_some_and(|state| state.pcid_enabled))
 }
 
 /// # Safety
@@ -210,4 +327,14 @@ pub fn pcid_enabled() -> bool {
 unsafe fn table_from_frame<'a>(hhdm_offset: u64, frame: PhysFrame<Size4KiB>) -> &'a PageTable {
     let ptr = (hhdm_offset.wrapping_add(frame.start_address().as_u64())) as *const PageTable;
     unsafe { &*ptr }
+}
+
+/// # Safety
+/// `frame` must point to a valid exclusively owned 4 KiB page-table frame accessible via HHDM.
+unsafe fn table_mut_from_frame<'a>(
+    hhdm_offset: u64,
+    frame: PhysFrame<Size4KiB>,
+) -> &'a mut PageTable {
+    let ptr = (hhdm_offset.wrapping_add(frame.start_address().as_u64())) as *mut PageTable;
+    unsafe { &mut *ptr }
 }

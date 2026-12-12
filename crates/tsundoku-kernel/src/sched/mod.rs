@@ -1,0 +1,522 @@
+//! Preemptive round-robin Ring 3 scheduler with FXSAVE/FXRSTOR and IOPB switching.
+
+use alloc::boxed::Box;
+use alloc::vec::Vec;
+use core::arch::naked_asm;
+use core::ptr;
+use core::sync::atomic::{AtomicBool, Ordering};
+
+use spin::Mutex;
+use tsundoku_abi::{
+    ControlPage, FramebufferMeta, NodeId, USER_CONTROL_PAGE_VADDR, USER_MMIO_BASE_VADDR,
+};
+use x86_64::VirtAddr;
+use x86_64::structures::paging::PageTableFlags;
+
+use crate::arch::current::{gdt, ioport::IoPortCap, syscall};
+use crate::hal;
+use crate::loader::elf;
+use crate::mm::pmm;
+use crate::mm::vmm::{self, AddressSpace};
+
+const KERNEL_STACK_SIZE: usize = 16 * 1024; // 16 KiB per-task Ring 0 stack
+const QUANTUM_TICKS: u64 = 2; // 20 ms round-robin time slice at 100 Hz
+
+#[repr(C, align(16))]
+struct FxSaveArea([u8; 512]);
+
+impl FxSaveArea {
+    fn new_initial() -> Self {
+        let mut area = Self([0u8; 512]);
+        // Standard x86_64 initial FPU control word (0x037F) and MXCSR (0x1F80).
+        area.0[0] = 0x7F;
+        area.0[1] = 0x03;
+        area.0[24] = 0x80;
+        area.0[25] = 0x1F;
+        area
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum TaskState {
+    Ready,
+    Running,
+    Blocked {
+        #[allow(dead_code)]
+        wait_mask: u64,
+        #[allow(dead_code)]
+        wait_all: bool,
+        deadline_tick: Option<u64>,
+    },
+    Dead,
+}
+
+struct Task {
+    node_id: NodeId,
+    name: &'static str,
+    is_user: bool,
+    state: TaskState,
+    address_space: Option<AddressSpace>,
+    #[allow(dead_code)]
+    kernel_stack: Option<Box<[u8; KERNEL_STACK_SIZE]>>,
+    kernel_stack_top: u64,
+    saved_rsp: u64,
+    fxsave: Box<FxSaveArea>,
+    control_page_hhdm: Option<*mut ControlPage>,
+    io_caps: Vec<IoPortCap>,
+}
+
+// SAFETY: Access is serialized through the interrupt-disabled `SCHED` mutex on BSP.
+unsafe impl Send for Task {}
+
+struct Scheduler {
+    tasks: Vec<Box<Task>>,
+    current_idx: usize,
+    next_node_id: u64,
+    slice_remaining: u64,
+}
+
+impl Scheduler {
+    const fn new() -> Self {
+        Self {
+            tasks: Vec::new(),
+            current_idx: 0,
+            next_node_id: 1,
+            slice_remaining: QUANTUM_TICKS,
+        }
+    }
+}
+
+static SCHED: Mutex<Scheduler> = Mutex::new(Scheduler::new());
+static SCHED_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Initializes task 0 (the Ring 0 bootstrap / idle / test-orchestrator thread).
+pub fn init() {
+    hal::without_interrupts(|| {
+        let mut sched = SCHED.lock();
+        if !sched.tasks.is_empty() {
+            return;
+        }
+        let kstack_top = hal::read_rsp() & !0xF;
+        sched.tasks.push(Box::new(Task {
+            node_id: NodeId(0),
+            name: "hon-kernel",
+            is_user: false,
+            state: TaskState::Running,
+            address_space: None,
+            kernel_stack: None,
+            kernel_stack_top: kstack_top,
+            saved_rsp: 0,
+            fxsave: Box::new(FxSaveArea::new_initial()),
+            control_page_hhdm: None,
+            io_caps: Vec::new(),
+        }));
+        sched.current_idx = 0;
+        sched.slice_remaining = QUANTUM_TICKS;
+    });
+}
+
+/// Enables timer-driven preemption and task switching.
+pub fn set_active(active: bool) {
+    SCHED_ACTIVE.store(active, Ordering::Release);
+}
+
+/// Loads a static ELF64 userspace node into a fresh Ring 3 `AddressSpace` with its `ControlPage`.
+pub fn spawn_user_node(
+    name: &'static str,
+    elf_bytes: &[u8],
+    io_caps: &[IoPortCap],
+    fb_mmio: Option<(u64, u64, u32, u32, u32, u16)>,
+) -> Result<NodeId, &'static str> {
+    let space = AddressSpace::new_user()?;
+    let loaded = elf::load_elf64(elf_bytes, &space)?;
+
+    let cp_frame = pmm::alloc_zeroed_frame().ok_or("OOM allocating node ControlPage")?;
+    space.map_user_page(
+        VirtAddr::new(USER_CONTROL_PAGE_VADDR),
+        cp_frame,
+        PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE,
+    )?;
+
+    let cp_hhdm =
+        pmm::hhdm_offset().wrapping_add(cp_frame.start_address().as_u64()) as *mut ControlPage;
+
+    let mut fb_meta = FramebufferMeta::ZEROED;
+    if let Some((phys_base, size, width, height, pitch, bpp)) = fb_mmio {
+        space.map_user_mmio_range(USER_MMIO_BASE_VADDR, phys_base, size as usize)?;
+        fb_meta = FramebufferMeta {
+            vaddr: USER_MMIO_BASE_VADDR,
+            size,
+            width,
+            height,
+            pitch,
+            bpp,
+            pixel_format: 0,
+        };
+    }
+
+    let mut kstack = Box::new([0u8; KERNEL_STACK_SIZE]);
+    let kstack_top = ((kstack.as_mut_ptr() as u64) + KERNEL_STACK_SIZE as u64) & !0xF;
+    let sel = gdt::selectors();
+
+    // Build initial Ring 0 kernel stack frame consumed by `switch_context` -> `enter_usermode_trampoline`.
+    let initial_rsp = unsafe {
+        let mut sp = kstack_top as *mut u64;
+        let mut push = |val: u64| {
+            sp = sp.sub(1);
+            ptr::write(sp, val);
+        };
+        // IRETQ frame (Ring 3): SS, RSP, RFLAGS(IF=1), CS, RIP
+        push(u64::from(sel.user_data.0));
+        push(loaded.user_rsp);
+        push(0x202); // IF = 1, reserved bit 1 = 1
+        push(u64::from(sel.user_code.0));
+        push(loaded.entry_rip);
+        // `switch_context` return address & callee-saved registers + initial RFLAGS (IF=0)
+        push(enter_usermode_trampoline as *const () as usize as u64);
+        push(0); // rbx
+        push(0); // rbp
+        push(0); // r12
+        push(0); // r13
+        push(0); // r14
+        push(0); // r15
+        push(0x002); // rflags (IF=0 until iretq)
+        sp as u64
+    };
+
+    hal::without_interrupts(|| {
+        let mut sched = SCHED.lock();
+        let node_id = NodeId(sched.next_node_id);
+        sched.next_node_id += 1;
+
+        // SAFETY: `cp_hhdm` points to newly allocated 4 KiB ControlPage frame.
+        unsafe {
+            ptr::write(cp_hhdm, ControlPage::new(node_id));
+            (*cp_hhdm).fb = fb_meta;
+        }
+
+        sched.tasks.push(Box::new(Task {
+            node_id,
+            name,
+            is_user: true,
+            state: TaskState::Ready,
+            address_space: Some(space),
+            kernel_stack: Some(kstack),
+            kernel_stack_top: kstack_top,
+            saved_rsp: initial_rsp,
+            fxsave: Box::new(FxSaveArea::new_initial()),
+            control_page_hhdm: Some(cp_hhdm),
+            io_caps: io_caps.to_vec(),
+        }));
+
+        Ok(node_id)
+    })
+}
+
+pub fn node_address_space(node_id: NodeId) -> Option<AddressSpace> {
+    hal::without_interrupts(|| {
+        let sched = SCHED.lock();
+        sched
+            .tasks
+            .iter()
+            .find(|t| t.node_id == node_id)
+            .and_then(|t| t.address_space)
+    })
+}
+
+pub fn node_control_page(node_id: NodeId) -> Option<*mut ControlPage> {
+    hal::without_interrupts(|| {
+        let sched = SCHED.lock();
+        sched
+            .tasks
+            .iter()
+            .find(|t| t.node_id == node_id)
+            .and_then(|t| t.control_page_hhdm)
+    })
+}
+
+pub fn current_node_id() -> NodeId {
+    hal::without_interrupts(|| {
+        let sched = SCHED.lock();
+        sched
+            .tasks
+            .get(sched.current_idx)
+            .map_or(NodeId(0), |t| t.node_id)
+    })
+}
+
+pub fn current_node_name() -> &'static str {
+    hal::without_interrupts(|| {
+        let sched = SCHED.lock();
+        sched
+            .tasks
+            .get(sched.current_idx)
+            .map_or("hon-kernel", |t| t.name)
+    })
+}
+
+#[allow(dead_code)]
+pub fn is_node_dead(node_id: NodeId) -> bool {
+    hal::without_interrupts(|| {
+        let sched = SCHED.lock();
+        sched
+            .tasks
+            .iter()
+            .find(|t| t.node_id == node_id)
+            .is_some_and(|t| t.state == TaskState::Dead)
+    })
+}
+
+/// Marks a blocked node as `Ready` so it will be scheduled.
+pub fn wake_node(node_id: NodeId) {
+    hal::without_interrupts(|| {
+        let mut sched = SCHED.lock();
+        if let Some(task) = sched.tasks.iter_mut().find(|t| t.node_id == node_id)
+            && matches!(task.state, TaskState::Blocked { .. })
+        {
+            task.state = TaskState::Ready;
+        }
+    });
+}
+
+/// Blocks the current Ring 3 node until woken or `deadline_tick`, then yields CPU.
+pub fn block_current(wait_mask: u64, wait_all: bool, deadline_tick: Option<u64>) {
+    hal::without_interrupts(|| {
+        {
+            let mut sched = SCHED.lock();
+            let idx = sched.current_idx;
+            if let Some(task) = sched.tasks.get_mut(idx) {
+                task.state = TaskState::Blocked {
+                    wait_mask,
+                    wait_all,
+                    deadline_tick,
+                };
+            }
+        }
+        schedule_locked_irqs_off();
+    });
+}
+
+/// Voluntarily yields the CPU to the next runnable task.
+pub fn yield_now() {
+    hal::without_interrupts(schedule_locked_irqs_off);
+}
+
+/// Called from the 100 Hz LAPIC timer IRQ handler (after EOI).
+pub fn on_timer_tick(now_ticks: u64) {
+    if !SCHED_ACTIVE.load(Ordering::Acquire) {
+        return;
+    }
+
+    let should_resched = {
+        let mut sched = SCHED.lock();
+        let mut woke_any = false;
+        for task in sched.tasks.iter_mut() {
+            if let TaskState::Blocked {
+                deadline_tick: Some(deadline),
+                ..
+            } = task.state
+                && now_ticks >= deadline
+            {
+                task.state = TaskState::Ready;
+                woke_any = true;
+            }
+        }
+
+        if sched.slice_remaining > 1 {
+            sched.slice_remaining -= 1;
+            woke_any && !sched.tasks[sched.current_idx].is_user
+        } else {
+            sched.slice_remaining = QUANTUM_TICKS;
+            true
+        }
+    };
+
+    if should_resched {
+        schedule_locked_irqs_off();
+    }
+}
+
+/// Terminates the currently faulting Ring 3 task and switches to the next runnable task.
+pub fn kill_current_user_task() -> ! {
+    hal::disable_interrupts();
+    let switch = {
+        let mut sched = SCHED.lock();
+        let cur = sched.current_idx;
+        if let Some(task) = sched.tasks.get_mut(cur)
+            && task.is_user
+        {
+            task.state = TaskState::Dead;
+        }
+        let next = pick_next_task(&sched, cur).unwrap_or(0);
+        sched.current_idx = next;
+        sched.slice_remaining = QUANTUM_TICKS;
+        sched.tasks[next].state = TaskState::Running;
+        let next_task = &sched.tasks[next];
+        gdt::apply_io_caps(&next_task.io_caps);
+        (
+            next_task.saved_rsp,
+            next_task.fxsave.0.as_ptr(),
+            next_task.kernel_stack_top,
+            next_task.address_space,
+        )
+    };
+
+    let (new_rsp, new_fx, new_kstack_top, new_space) = switch;
+    gdt::set_rsp0(VirtAddr::new(new_kstack_top));
+    syscall::set_kernel_rsp(new_kstack_top);
+    match new_space {
+        Some(space) => space.switch_to(),
+        None => vmm::switch_to_kernel_space(),
+    }
+
+    // SAFETY: Switching away permanently from dead Ring 3 task to valid runnable task stack.
+    unsafe {
+        switch_context_noreturn(new_rsp, new_fx);
+    }
+}
+
+fn schedule_locked_irqs_off() {
+    if !SCHED_ACTIVE.load(Ordering::Acquire) {
+        return;
+    }
+
+    let transition = {
+        let mut sched = SCHED.lock();
+        if sched.tasks.len() <= 1 {
+            return;
+        }
+        let cur = sched.current_idx;
+        let Some(next) = pick_next_task(&sched, cur) else {
+            return;
+        };
+        if next == cur {
+            return;
+        }
+
+        if sched.tasks[cur].state == TaskState::Running {
+            sched.tasks[cur].state = TaskState::Ready;
+        }
+        sched.tasks[next].state = TaskState::Running;
+        sched.current_idx = next;
+        sched.slice_remaining = QUANTUM_TICKS;
+
+        let old_rsp_ptr = &raw mut sched.tasks[cur].saved_rsp;
+        let old_fx_ptr = sched.tasks[cur].fxsave.0.as_mut_ptr();
+        let new_rsp = sched.tasks[next].saved_rsp;
+        let new_fx_ptr = sched.tasks[next].fxsave.0.as_ptr();
+        let new_kstack_top = sched.tasks[next].kernel_stack_top;
+        let new_space = sched.tasks[next].address_space;
+
+        gdt::apply_io_caps(&sched.tasks[next].io_caps);
+
+        (
+            old_rsp_ptr,
+            new_rsp,
+            old_fx_ptr,
+            new_fx_ptr,
+            new_kstack_top,
+            new_space,
+        )
+    };
+
+    let (old_rsp_ptr, new_rsp, old_fx_ptr, new_fx_ptr, new_kstack_top, new_space) = transition;
+    gdt::set_rsp0(VirtAddr::new(new_kstack_top));
+    syscall::set_kernel_rsp(new_kstack_top);
+    match new_space {
+        Some(space) => space.switch_to(),
+        None => vmm::switch_to_kernel_space(),
+    }
+
+    // SAFETY: Both tasks have valid kernel stacks and 16-byte aligned FXSAVE areas.
+    unsafe {
+        switch_context(old_rsp_ptr, new_rsp, old_fx_ptr, new_fx_ptr);
+    }
+}
+
+fn pick_next_task(sched: &Scheduler, current: usize) -> Option<usize> {
+    let n = sched.tasks.len();
+    // Round-robin across all runnable tasks (including task 0 so kernel orchestrator/idle runs fairly).
+    for offset in 1..=n {
+        let idx = (current + offset) % n;
+        if sched.tasks[idx].state == TaskState::Ready {
+            return Some(idx);
+        }
+    }
+    if sched.tasks[current].state == TaskState::Running {
+        Some(current)
+    } else if sched.tasks[0].state != TaskState::Dead {
+        Some(0)
+    } else {
+        None
+    }
+}
+
+#[unsafe(naked)]
+unsafe extern "C" fn switch_context(
+    old_rsp: *mut u64,
+    new_rsp: u64,
+    old_fx: *mut u8,
+    new_fx: *const u8,
+) {
+    naked_asm!(
+        "push rbx",
+        "push rbp",
+        "push r12",
+        "push r13",
+        "push r14",
+        "push r15",
+        "pushfq",
+        "fxsave64 [rdx]",
+        "mov [rdi], rsp",
+        "mov rsp, rsi",
+        "fxrstor64 [rcx]",
+        "popfq",
+        "pop r15",
+        "pop r14",
+        "pop r13",
+        "pop r12",
+        "pop rbp",
+        "pop rbx",
+        "ret",
+    );
+}
+
+#[unsafe(naked)]
+unsafe extern "C" fn switch_context_noreturn(new_rsp: u64, new_fx: *const u8) -> ! {
+    naked_asm!(
+        "mov rsp, rdi",
+        "fxrstor64 [rsi]",
+        "popfq",
+        "pop r15",
+        "pop r14",
+        "pop r13",
+        "pop r12",
+        "pop rbp",
+        "pop rbx",
+        "ret",
+    );
+}
+
+#[unsafe(naked)]
+unsafe extern "C" fn enter_usermode_trampoline() -> ! {
+    naked_asm!(
+        "xor rax, rax",
+        "xor rbx, rbx",
+        "xor rcx, rcx",
+        "xor rdx, rdx",
+        "xor rsi, rsi",
+        "xor rbp, rbp",
+        "xor r8, r8",
+        "xor r9, r9",
+        "xor r10, r10",
+        "xor r11, r11",
+        "xor r12, r12",
+        "xor r13, r13",
+        "xor r14, r14",
+        "xor r15, r15",
+        "mov rdi, {cp_vaddr}",
+        "iretq",
+        cp_vaddr = const USER_CONTROL_PAGE_VADDR,
+    );
+}

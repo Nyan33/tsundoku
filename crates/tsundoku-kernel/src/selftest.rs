@@ -1,4 +1,4 @@
-//! Ring 0 self-test suite executed under `feature = "self-test"` for the QEMU oracle.
+//! Ring 0 (M1) and Ring 3 3-node graph (M2) self-test suite for the QEMU oracle.
 
 use alloc::collections::BTreeMap;
 use alloc::format;
@@ -12,15 +12,21 @@ use x86_64::structures::paging::{PageTableFlags, PhysFrame, Size4KiB};
 use crate::arch::current::{apic, idt};
 use crate::hal::{self, QemuExitCode};
 use crate::mm::{pmm, vmm};
+use crate::{BootFramebuffer, BootGraph, ipc, sched};
 
-pub fn run_all() -> ! {
-    crate::klog!("TEST", "Starting M1 Ring 0 self-test suite...");
+pub fn run_all(graph: Option<BootGraph>, primary_fb: Option<BootFramebuffer>) -> ! {
+    crate::klog!("TEST", "Starting Ring 0 (M1) self-test suite...");
 
     test_pmm();
     test_vmm();
     test_idt_bp();
     test_heap_alloc();
     test_apic_timer();
+
+    if let Some(graph) = graph {
+        crate::klog!("TEST", "Starting M2 Ring 3 3-node graph integration tests...");
+        test_m2_ring3_graph(graph, primary_fb);
+    }
 
     crate::kprintln!("[TEST] ALL PASSED");
     hal::exit_qemu(QemuExitCode::Success);
@@ -61,7 +67,10 @@ fn test_vmm() {
     const MAGIC: u64 = 0xDEAD_BEEF_CAFE_BABE;
 
     let virt = VirtAddr::new(TEST_VADDR);
-    assert!(vmm::translate(virt).is_none(), "test address should start unmapped");
+    assert!(
+        vmm::translate(virt).is_none(),
+        "test address should start unmapped"
+    );
 
     let frame = pmm::alloc_frame().expect("PMM alloc_frame for VMM test");
     let flags =
@@ -80,7 +89,10 @@ fn test_vmm() {
 
     let unmapped = vmm::unmap_page(virt).expect("VMM unmap_page failed");
     assert_eq!(unmapped, frame);
-    assert!(vmm::translate(virt).is_none(), "test address should be unmapped after unmap");
+    assert!(
+        vmm::translate(virt).is_none(),
+        "test address should be unmapped after unmap"
+    );
 
     pmm::dealloc_frame(frame).expect("PMM dealloc_frame for VMM test");
     crate::kprintln!("[TEST] PASS: vmm");
@@ -127,4 +139,89 @@ fn test_apic_timer() {
     hal::disable_interrupts();
 
     crate::kprintln!("[TEST] PASS: apic_timer");
+}
+
+fn wait_ticks(delta: u64) {
+    let target = apic::ticks().saturating_add(delta);
+    while apic::ticks() < target {
+        sched::yield_now();
+        hal::halt();
+    }
+}
+
+fn test_m2_ring3_graph(graph: BootGraph, primary_fb: Option<BootFramebuffer>) {
+    // Enable preemptive Ring 3 scheduling and let all nodes initialize & run their timeout check.
+    sched::set_active(true);
+    hal::enable_interrupts();
+
+    // Wait up to 300 ticks (3 seconds) for `router-demo` to verify `sys_sync` TimedOut
+    // and for `fault-probe` (if loaded) to be killed on unauthorized I/O port `#GP`.
+    let start = apic::ticks();
+    while !ipc::ORACLE_TIMEOUT_VERIFIED.load(Ordering::SeqCst) {
+        if apic::ticks() - start > 300 {
+            panic!("Timed out waiting for Ring 3 sys_sync TimedOut verification");
+        }
+        sched::yield_now();
+        hal::halt();
+    }
+    crate::kprintln!("[TEST] PASS: m2_sys_sync_timeout");
+
+    if let Some(fault_node) = graph.fault_probe_node {
+        let fault_start = apic::ticks();
+        while !sched::is_node_dead(fault_node) || idt::USER_FAULT_KILLS.load(Ordering::SeqCst) == 0
+        {
+            if apic::ticks() - fault_start > 200 {
+                panic!("fault-probe was not killed on unauthorized Ring 3 I/O port access");
+            }
+            sched::yield_now();
+            hal::halt();
+        }
+        crate::kprintln!("[TEST] PASS: m2_ioport_isolation");
+    }
+
+    // Inject PS/2 Set 1 scancodes for "tsundoku\n" via IRQ1 PortRing into Ring 3 `kbd-ps2`.
+    // t=0x14, s=0x1F, u=0x16, n=0x31, d=0x20, o=0x18, k=0x25, u=0x16, Enter=0x1C
+    const SCANCODES: &[u8] = &[0x14, 0x1F, 0x16, 0x31, 0x20, 0x18, 0x25, 0x16, 0x1C];
+    for &sc in SCANCODES {
+        ipc::deliver_irq(1, Some(sc));
+        // Release scancode (`sc | 0x80`)
+        ipc::deliver_irq(1, Some(sc | 0x80));
+        wait_ticks(1);
+    }
+
+    // Wait up to 300 ticks (3 seconds) for `kbd-ps2` -> `router-demo` -> `fb-console` pipeline.
+    let pipe_start = apic::ticks();
+    while !ipc::ORACLE_FB_LINE_VERIFIED.load(Ordering::SeqCst) {
+        if apic::ticks() - pipe_start > 300 {
+            panic!("Timed out waiting for Ring 3 3-node pipeline to render 'tsundoku'");
+        }
+        sched::yield_now();
+        hal::halt();
+    }
+
+    // Verify linear framebuffer actually contains non-zero rendered pixels from `fb-console`.
+    if let Some(fb) = primary_fb {
+        let fb_ptr = fb.hhdm_vaddr as *const u32;
+        let sample_pixels = ((fb.width as usize) * (fb.height as usize).min(64)).min(1280 * 64);
+        let mut non_zero = 0usize;
+        for i in 0..sample_pixels {
+            // SAFETY: Limine LFB is mapped in HHDM for `fb.size` bytes.
+            if unsafe { fb_ptr.add(i).read_volatile() } != 0 {
+                non_zero += 1;
+            }
+        }
+        assert!(
+            non_zero > 100,
+            "fb-console did not draw visible pixels into Limine framebuffer (non_zero={non_zero})"
+        );
+        crate::klog!(
+            "TEST",
+            "Verified Limine LFB non-zero glyph pixels in top band: {}",
+            non_zero
+        );
+    }
+
+    sched::set_active(false);
+    hal::disable_interrupts();
+    crate::kprintln!("[TEST] PASS: m2_ring3_pipeline");
 }

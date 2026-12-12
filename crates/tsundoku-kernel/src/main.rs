@@ -2,17 +2,21 @@
 #![no_main]
 #![feature(abi_x86_interrupt)]
 
-//! Tsundoku OS Ring 0 Ownership-Dataflow Kernel (`Hon`, M1 Bootstrap & HAL).
+//! Tsundoku OS Ring 0 Ownership-Dataflow Kernel (`Hon`, M1–M2 Bootstrap, HAL, Ring 3 & Shiori IPC).
 
 extern crate alloc;
 
 mod arch;
 mod hal;
+mod ipc;
+mod loader;
 mod mm;
+mod sched;
 #[cfg(feature = "self-test")]
 mod selftest;
 
 use core::panic::PanicInfo;
+use core::slice;
 
 use limine::BaseRevision;
 use limine::request::{
@@ -20,15 +24,62 @@ use limine::request::{
     RequestsStartMarker, StackSizeRequest,
 };
 use spin::Once;
-use tsundoku_abi::{MsgSlot, PAGE_SIZE, SYS_SYNC_NR};
+use tsundoku_abi::{MsgSlot, NodeId, PAGE_SIZE, PortDirection, SYS_SYNC_NR, schema};
+
+use crate::arch::current::ioport::IoPortCap;
+
+const MAX_BOOT_MODULES: usize = 8;
+
+#[derive(Copy, Clone)]
+pub struct BootFramebuffer {
+    pub phys_base: u64,
+    pub hhdm_vaddr: u64,
+    pub size: u64,
+    pub width: u32,
+    pub height: u32,
+    pub pitch: u32,
+    pub bpp: u16,
+}
+
+#[derive(Copy, Clone)]
+pub struct BootModule {
+    pub data_ptr: *const u8,
+    pub size: usize,
+    pub name: [u8; 32],
+    pub name_len: usize,
+}
+
+impl BootModule {
+    const EMPTY: Self = Self {
+        data_ptr: core::ptr::null(),
+        size: 0,
+        name: [0u8; 32],
+        name_len: 0,
+    };
+
+    pub fn name_str(&self) -> &str {
+        core::str::from_utf8(&self.name[..self.name_len]).unwrap_or("")
+    }
+
+    /// Returns the module's ELF image slice (backed by `EXECUTABLE_AND_MODULES` RAM).
+    pub fn as_bytes(&self) -> &'static [u8] {
+        // SAFETY: Limine maps module bytes permanently in `EXECUTABLE_AND_MODULES`.
+        unsafe { slice::from_raw_parts(self.data_ptr, self.size) }
+    }
+}
+
+// SAFETY: Module bytes reside in permanent `EXECUTABLE_AND_MODULES` memory.
+unsafe impl Sync for BootModule {}
+unsafe impl Send for BootModule {}
 
 #[allow(dead_code)]
 struct BootSummary {
     hhdm_offset: u64,
     memmap_entries: usize,
     framebuffer_count: usize,
-    primary_fb: Option<(u64, u64, u64, u16)>,
+    primary_fb: Option<BootFramebuffer>,
     module_count: usize,
+    modules: [BootModule; MAX_BOOT_MODULES],
 }
 
 static BOOT_SUMMARY: Once<BootSummary> = Once::new();
@@ -65,23 +116,120 @@ static MODULE_REQUEST: ModuleRequest = ModuleRequest::new();
 #[unsafe(link_section = ".limine_requests_end")]
 static _LIMINE_END_MARKER: RequestsEndMarker = RequestsEndMarker::new();
 
+/// Extracts the basename from a Limine module path (e.g. `/boot/kbd-ps2` -> `kbd-ps2`).
+fn copy_module_basename(path: &[u8]) -> ([u8; 32], usize) {
+    let trimmed = match path.iter().rposition(|&b| b == b'/') {
+        Some(pos) => &path[pos + 1..],
+        None => path,
+    };
+    let len = trimmed.len().min(32);
+    let mut out = [0u8; 32];
+    out[..len].copy_from_slice(&trimmed[..len]);
+    (out, len)
+}
+
+/// Spawns and wires the M2 3-node graph (`kbd-ps2` -> `router-demo` -> `fb-console`),
+/// plus optional `fault-probe` node when present in boot modules.
+pub struct BootGraph {
+    #[allow(dead_code)]
+    pub kbd_node: NodeId,
+    #[allow(dead_code)]
+    pub router_node: NodeId,
+    #[allow(dead_code)]
+    pub fb_node: NodeId,
+    pub fault_probe_node: Option<NodeId>,
+}
+
+fn find_module<'a>(modules: &'a [BootModule], name: &str) -> Option<&'a BootModule> {
+    modules.iter().find(|m| m.name_str() == name)
+}
+
+fn setup_m2_graph(
+    modules: &[BootModule],
+    primary_fb: Option<BootFramebuffer>,
+) -> Option<BootGraph> {
+    let kbd_mod = find_module(modules, "kbd-ps2")?;
+    let router_mod = find_module(modules, "router-demo")?;
+    let fb_mod = find_module(modules, "fb-console")?;
+
+    let kbd_caps = [IoPortCap::single(0x60), IoPortCap::single(0x64)];
+    let kbd_node = sched::spawn_user_node("kbd-ps2", kbd_mod.as_bytes(), &kbd_caps, None)
+        .expect("spawn kbd-ps2 failed");
+    let router_node = sched::spawn_user_node("router-demo", router_mod.as_bytes(), &[], None)
+        .expect("spawn router-demo failed");
+
+    let fb_mmio = primary_fb.map(|fb| {
+        (
+            fb.phys_base,
+            fb.size,
+            fb.width,
+            fb.height,
+            fb.pitch,
+            fb.bpp,
+        )
+    });
+    let fb_node = sched::spawn_user_node("fb-console", fb_mod.as_bytes(), &[], fb_mmio)
+        .expect("spawn fb-console failed");
+
+    // Wire graph: IRQ1 -> kbd-ps2[0], kbd-ps2[1] -> router-demo[0], router-demo[1] -> fb-console[0]
+    let irq_port = ipc::create_irq1_port().expect("create IRQ1 port");
+    ipc::bind_port(irq_port, kbd_node, 0, PortDirection::Input).expect("bind IRQ1 -> kbd-ps2");
+
+    let key_port = ipc::create_port(schema::KEY_EVENT_V1, None).expect("create KEY_EVENT port");
+    ipc::bind_port(key_port, kbd_node, 1, PortDirection::Output)
+        .expect("bind kbd-ps2 -> key_port");
+    ipc::bind_port(key_port, router_node, 0, PortDirection::Input)
+        .expect("bind key_port -> router-demo");
+
+    let console_port =
+        ipc::create_port(schema::CONSOLE_TEXT_V1, None).expect("create CONSOLE_TEXT port");
+    ipc::bind_port(console_port, router_node, 1, PortDirection::Output)
+        .expect("bind router-demo -> console_port");
+    ipc::bind_port(console_port, fb_node, 0, PortDirection::Input)
+        .expect("bind console_port -> fb-console");
+
+    let fault_probe_node = find_module(modules, "fault-probe").map(|m| {
+        sched::spawn_user_node("fault-probe", m.as_bytes(), &[], None)
+            .expect("spawn fault-probe failed")
+    });
+
+    klog!(
+        "GRAPH",
+        "Wired M2 Ring 3 graph: IRQ1 -> kbd-ps2({}) -> router-demo({}) -> fb-console({})",
+        kbd_node.0,
+        router_node.0,
+        fb_node.0
+    );
+
+    Some(BootGraph {
+        kbd_node,
+        router_node,
+        fb_node,
+        fault_probe_node,
+    })
+}
+
 /// Kernel entry point invoked by Limine in 64-bit higher-half Long Mode.
 #[unsafe(no_mangle)]
 extern "C" fn _start() -> ! {
     hal::disable_interrupts();
     hal::serial::init();
 
-    klog!("HON", "Tsundoku OS (Hon) M1 booting...");
+    klog!("HON", "Tsundoku OS (Hon) M2 booting...");
 
     if !BASE_REVISION.is_supported() {
         panic!("Unsupported Limine base revision");
     }
 
+    arch::current::init_fpu_sse();
     arch::current::gdt::init();
-    klog!("HAL", "64-bit GDT & TSS (IST #DF/#PF) initialized");
+    klog!("HAL", "64-bit GDT & TSS (IST #DF/#PF + IOPB) initialized");
 
     arch::current::idt::init();
     klog!("HAL", "64-bit IDT loaded");
+
+    arch::current::syscall::init();
+    klog!("HAL", "SYSCALL/SYSRET MSRs configured");
 
     let hhdm_offset = HHDM_REQUEST
         .get_response()
@@ -97,15 +245,40 @@ extern "C" fn _start() -> ! {
     if let Some(fb_resp) = FRAMEBUFFER_REQUEST.get_response() {
         for fb in fb_resp.framebuffers() {
             if primary_fb.is_none() {
-                primary_fb = Some((fb.width(), fb.height(), fb.pitch(), fb.bpp()));
+                let hhdm_vaddr = fb.addr() as u64;
+                let phys_base = hhdm_vaddr.wrapping_sub(hhdm_offset);
+                let size = fb.pitch().saturating_mul(fb.height());
+                primary_fb = Some(BootFramebuffer {
+                    phys_base,
+                    hhdm_vaddr,
+                    size,
+                    width: fb.width() as u32,
+                    height: fb.height() as u32,
+                    pitch: fb.pitch() as u32,
+                    bpp: fb.bpp(),
+                });
             }
             fb_count += 1;
         }
     }
 
-    let module_count = MODULE_REQUEST
-        .get_response()
-        .map_or(0, |r| r.modules().len());
+    let mut modules = [BootModule::EMPTY; MAX_BOOT_MODULES];
+    let mut module_count = 0usize;
+    if let Some(mod_resp) = MODULE_REQUEST.get_response() {
+        for m in mod_resp.modules() {
+            if module_count >= MAX_BOOT_MODULES {
+                break;
+            }
+            let (name, name_len) = copy_module_basename(m.path().to_bytes());
+            modules[module_count] = BootModule {
+                data_ptr: m.addr(),
+                size: m.size() as usize,
+                name,
+                name_len,
+            };
+            module_count += 1;
+        }
+    }
 
     BOOT_SUMMARY.call_once(|| BootSummary {
         hhdm_offset,
@@ -113,6 +286,7 @@ extern "C" fn _start() -> ! {
         framebuffer_count: fb_count,
         primary_fb,
         module_count,
+        modules,
     });
 
     let pmm_initial = mm::pmm::init(memmap_entries, hhdm_offset).expect("PMM init failed");
@@ -123,6 +297,8 @@ extern "C" fn _start() -> ! {
 
     mm::heap::init().expect("Kernel heap init failed");
     let apic_info = arch::current::apic::init().expect("Local APIC init failed");
+    arch::current::apic::init_ioapic_irq1().expect("IOAPIC IRQ1 init failed");
+    sched::init();
 
     let abi_sanity = (SYS_SYNC_NR, core::mem::size_of::<MsgSlot>());
     klog!(
@@ -152,8 +328,17 @@ extern "C" fn _start() -> ! {
         mm::heap::HEAP_SIZE / 1024,
         mm::heap::HEAP_START
     );
-    if let Some((w, h, pitch, bpp)) = primary_fb {
-        klog!("GFX", "Limine LFB {}x{} {}bpp (pitch={}, count={})", w, h, bpp, pitch, fb_count);
+    if let Some(fb) = primary_fb {
+        klog!(
+            "GFX",
+            "Limine LFB {}x{} {}bpp (pitch={}, phys={:#x}, count={})",
+            fb.width,
+            fb.height,
+            fb.bpp,
+            fb.pitch,
+            fb.phys_base,
+            fb_count
+        );
     } else {
         klog!("GFX", "No framebuffer attached");
     }
@@ -167,14 +352,23 @@ extern "C" fn _start() -> ! {
         apic_info.tsc_mhz
     );
 
+    let active_modules = &modules[..module_count];
+    let graph = setup_m2_graph(active_modules, primary_fb);
+
     #[cfg(feature = "self-test")]
-    selftest::run_all();
+    selftest::run_all(graph, primary_fb);
 
     #[cfg(not(feature = "self-test"))]
     {
+        if graph.is_some() {
+            sched::set_active(true);
+            klog!("HON", "M2 Ring 3 Patchbay graph running.");
+        } else {
+            klog!("HON", "M2 bootstrap complete (no boot modules); idling.");
+        }
         hal::enable_interrupts();
-        klog!("HON", "M1 bootstrap complete; idling.");
         loop {
+            sched::yield_now();
             hal::halt();
         }
     }

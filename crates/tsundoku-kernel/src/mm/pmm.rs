@@ -50,6 +50,7 @@ pub struct PmmStats {
 
 struct PmmState {
     frames: &'static mut [FrameMeta],
+    hhdm_offset: u64,
     next_hint: usize,
     free_frames: usize,
     kernel_frames: usize,
@@ -205,6 +206,7 @@ pub fn init(entries: &[&Entry], hhdm_offset: u64) -> Result<PmmStats, &'static s
     hal::without_interrupts(|| {
         *PMM.lock() = Some(PmmState {
             frames,
+            hhdm_offset,
             next_hint: 1,
             free_frames,
             kernel_frames,
@@ -245,6 +247,70 @@ pub fn alloc_frame() -> Option<PhysFrame<Size4KiB>> {
         }
         None
     })
+}
+
+/// Allocates `count` physically contiguous 4 KiB frames and zeroes them via HHDM.
+pub fn alloc_contiguous_frames(count: usize) -> Option<PhysFrame<Size4KiB>> {
+    if count == 0 {
+        return None;
+    }
+    hal::without_interrupts(|| {
+        let mut guard = PMM.lock();
+        let state = guard.as_mut()?;
+        if state.free_frames < count || count >= state.frames.len() {
+            return None;
+        }
+
+        let len = state.frames.len();
+        let mut run_start = 1usize;
+        let mut run_len = 0usize;
+
+        for idx in 1..len {
+            if state.frames[idx].flags == FRAME_FREE {
+                if run_len == 0 {
+                    run_start = idx;
+                }
+                run_len += 1;
+                if run_len == count {
+                    for meta in &mut state.frames[run_start..run_start + count] {
+                        meta.flags = FRAME_KERNEL;
+                        meta.owner_node = 0;
+                        meta.pin_count = 0;
+                        meta.generation = meta.generation.wrapping_add(1);
+                    }
+                    state.free_frames -= count;
+                    state.kernel_frames += count;
+                    let phys_base = (run_start * PAGE_SIZE) as u64;
+                    let ptr = (state.hhdm_offset.wrapping_add(phys_base)) as *mut u8;
+                    // SAFETY: Newly exclusively allocated contiguous frames mapped via HHDM.
+                    unsafe {
+                        core::ptr::write_bytes(ptr, 0, count * PAGE_SIZE);
+                    }
+                    return Some(PhysFrame::containing_address(PhysAddr::new(phys_base)));
+                }
+            } else {
+                run_len = 0;
+            }
+        }
+        None
+    })
+}
+
+/// Allocates a single zeroed 4 KiB physical frame.
+pub fn alloc_zeroed_frame() -> Option<PhysFrame<Size4KiB>> {
+    let frame = alloc_frame()?;
+    let hhdm = hhdm_offset();
+    let ptr = (hhdm.wrapping_add(frame.start_address().as_u64())) as *mut u8;
+    // SAFETY: Newly allocated exclusive frame mapped via HHDM.
+    unsafe {
+        core::ptr::write_bytes(ptr, 0, PAGE_SIZE);
+    }
+    Some(frame)
+}
+
+/// Returns the Limine Higher-Half Direct Map offset.
+pub fn hhdm_offset() -> u64 {
+    hal::without_interrupts(|| PMM.lock().as_ref().map_or(0, |s| s.hhdm_offset))
 }
 
 /// Releases a previously allocated unpinned kernel physical frame back to `FRAME_FREE`.
