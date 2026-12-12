@@ -56,7 +56,7 @@ See [docs/ROADMAP.md](docs/ROADMAP.md) for concrete technical checklists and QEM
 | Milestone | Goal | Key Components & Definition of Done |
 | :--- | :--- | :--- |
 | **M0** | Foundation *(✅)* | Git repo, specs, Cargo workspace, `tsundoku-abi` (`Shiori`) unit tests, ELF64 `Hon` kernel stub under Limine. |
-| **M1** | QEMU Oracle & Early 64-bit Ring 0 | UEFI/Limine boot in QEMU, COM1 serial logs, GDT/IDT/TSS, APIC, PMM (`FrameMeta`), VMM (4-level paging + HHDM), `isa-debug-exit`. |
+| **M1** | QEMU Oracle & Early 64-bit Ring 0 *(✅)* | UEFI/Limine boot in QEMU, COM1 serial logs, GDT/IDT/TSS, APIC, PMM (`FrameMeta`), VMM (4-level paging + HHDM), `isa-debug-exit`. |
 | **M2** | `Shiori` Rings & Ring 3 Prototype | `SYSCALL`/`SYSRET`, scheduler, `ControlPage`, `PortRing`, `sys_sync`, 3-node loop (`kbd-ps2` → `router-demo` → `fb-console`). |
 | **M3** | MMU Move Semantics (Zero-Copy) | `PAGE_TRANSFER`, batching, `PCID`/`INVPCID`, cross-node page transfer test + fail-fast `#PF` on sender use-after-move. |
 | **M4** | Librarian `Shisho` & `Kagami` | Graph supervisor `Shisho`, `*.satsu.toml` profiles, 5-phase live hot-swap, `Kagami` wiretap/tee & replay node. |
@@ -68,15 +68,21 @@ See [docs/ROADMAP.md](docs/ROADMAP.md) for concrete technical checklists and QEM
 
 ---
 
-## Quick Start (Current Stage: M0)
+## Quick Start (Current Stage: M1)
 
 ```powershell
 # Verify installed toolchain (Rust nightly, x86_64-unknown-none, QEMU/OVMF)
-cargo xtask check-env
+cargo xtask check-env --require-qemu
 
 # Run host unit tests for ABI and node primitives
 cargo test
 
 # Cross-compile the higher-half ELF64 kernel (x86_64-unknown-none)
 cargo xtask build-kernel
+
+# Run headless QEMU Ring 0 self-test oracle (UEFI/Limine + COM1 + isa-debug-exit)
+cargo xtask test
+
+# Boot interactively in QEMU with graphical window + serial output
+cargo xtask run
 ```

@@ -21,6 +21,7 @@ version = "0.1.0"
 [workspace.dependencies]
 bitflags = { version = "2.13.2", default-features = false }
 limine = "0.5.0"
+linked_list_allocator = { version = "0.10.5", default-features = false, features = ["use_spin"] }
 spin = { version = "0.12.3", default-features = false, features = ["mutex", "spin_mutex", "once", "rwlock"] }
 x86_64 = { version = "0.15.5", default-features = false, features = ["instructions", "abi_x86_interrupt"] }
 tsundoku-abi = { path = "crates/tsundoku-abi" }

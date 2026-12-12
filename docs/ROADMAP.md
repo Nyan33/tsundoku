@@ -56,7 +56,7 @@ Tsundoku OS изначально проектируется как **чисто 
 ```mermaid
 flowchart TD
     M0["M0: Фундамент, ABI и сборка ELF64 (Выполнено)"]
-    M1["M1: QEMU-оракул, HAL, PMM/VMM и Heap (Hon)"]
+    M1["M1: QEMU-оракул, HAL, PMM/VMM и Heap (Выполнено)"]
     M2["M2: Ring 3, sys_sync, PortRing и 3-узловой прототип (Shiori)"]
     M3["M3: Move-семантика в MMU — Zero-Copy Page Transfer"]
     M4["M4: Библиотекарь Shisho, Satsu-профили, Hot-Swap и Kagami"]
@@ -99,7 +99,7 @@ flowchart TD
 
 ---
 
-### Этап M1 — «QEMU-оракул» и ранний 64-битный Ring 0 (`Hon` Bootstrap)
+### Этап M1 — «QEMU-оракул» и ранний 64-битный Ring 0 (`Hon` Bootstrap) *(Выполнено ✅)*
 
 - **Цель**: превратить заглушку `tsundoku-kernel` в полноценно загружаемое в QEMU/UEFI 64-битное микроядро с диагностикой, прерываниями, управлением физической/виртуальной памятью и автоматическим интеграционным тестом.
 - **Крейты и модули**:

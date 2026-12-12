@@ -1,9 +1,27 @@
+mod esp;
+mod limine_fetch;
+mod qemu;
+
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+use std::time::Duration;
+
+use qemu::{QemuMode, find_ovmf_firmware, find_qemu_binary, run_qemu};
 
 const TARGET_TRIPLE: &str = "x86_64-unknown-none";
+const QEMU_TEST_TIMEOUT: Duration = Duration::from_secs(30);
+const QEMU_EXIT_SUCCESS_CODE: i32 = 33; // (0x10 << 1) | 1
+
+const REQUIRED_TEST_MARKERS: &[&str] = &[
+    "[TEST] PASS: pmm",
+    "[TEST] PASS: vmm",
+    "[TEST] PASS: idt_bp",
+    "[TEST] PASS: heap_alloc",
+    "[TEST] PASS: apic_timer",
+    "[TEST] ALL PASSED",
+];
 
 fn main() -> ExitCode {
     let mut args = env::args().skip(1);
@@ -16,6 +34,8 @@ fn main() -> ExitCode {
     match cmd.as_str() {
         "check-env" => cmd_check_env(&rest),
         "build-kernel" => cmd_build_kernel(&rest),
+        "run" => cmd_run(&rest),
+        "test" => cmd_test(&rest),
         "-h" | "--help" | "help" => {
             print_usage();
             ExitCode::SUCCESS
@@ -32,8 +52,10 @@ fn print_usage() {
     println!(
         "Tsundoku OS xtask runner\n\
          Usage:\n\
-         \tcargo xtask check-env [--require-qemu]   Verify Rust toolchain, target, and QEMU/OVMF\n\
-         \tcargo xtask build-kernel [--release]     Build tsundoku-kernel ELF64 for {TARGET_TRIPLE}"
+         \tcargo xtask check-env [--require-qemu]                Verify Rust toolchain, target, and QEMU/OVMF\n\
+         \tcargo xtask build-kernel [--release] [--features ...] Build tsundoku-kernel ELF64 for {TARGET_TRIPLE}\n\
+         \tcargo xtask run [--release]                           Boot tsundoku-kernel in QEMU with UEFI/Limine\n\
+         \tcargo xtask test [--release]                          Run headless QEMU Ring 0 self-test oracle"
     );
 }
 
@@ -50,60 +72,6 @@ fn run_capture(program: &str, args: &[&str]) -> Option<String> {
         return None;
     }
     Some(String::from_utf8_lossy(&output.stdout).trim().to_string())
-}
-
-fn find_qemu_binary() -> Option<PathBuf> {
-    let bin_name = if cfg!(windows) {
-        "qemu-system-x86_64.exe"
-    } else {
-        "qemu-system-x86_64"
-    };
-
-    if let Some(path_var) = env::var_os("PATH") {
-        for dir in env::split_paths(&path_var) {
-            let candidate = dir.join(bin_name);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-
-    if cfg!(windows) {
-        let mut candidates = vec![PathBuf::from(r"C:\Program Files\qemu").join(bin_name)];
-        if let Some(local_app_data) = env::var_os("LOCALAPPDATA") {
-            candidates.push(
-                PathBuf::from(local_app_data)
-                    .join("Programs")
-                    .join("qemu")
-                    .join(bin_name),
-            );
-        }
-        for candidate in candidates {
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-
-    None
-}
-
-fn find_ovmf_firmware(qemu_bin: Option<&Path>) -> Option<PathBuf> {
-    let mut candidates = Vec::new();
-    if let Some(bin) = qemu_bin
-        && let Some(bin_dir) = bin.parent()
-    {
-        candidates.push(bin_dir.join("share").join("edk2-x86_64-code.fd"));
-        candidates.push(bin_dir.join("../share/qemu/edk2-x86_64-code.fd"));
-    }
-
-    if !cfg!(windows) {
-        candidates.push(PathBuf::from("/usr/share/OVMF/OVMF_CODE.fd"));
-        candidates.push(PathBuf::from("/usr/share/OVMF/OVMF_CODE_4M.fd"));
-        candidates.push(PathBuf::from("/usr/share/edk2/ovmf/OVMF_CODE.fd"));
-    }
-
-    candidates.into_iter().find(|p| p.is_file())
 }
 
 fn cmd_check_env(args: &[String]) -> ExitCode {
@@ -189,8 +157,63 @@ fn cmd_check_env(args: &[String]) -> ExitCode {
     }
 }
 
+struct BuildKernelOptions {
+    release: bool,
+    features: Option<String>,
+}
+
+fn parse_build_kernel_args(args: &[String]) -> Result<BuildKernelOptions, String> {
+    let mut release = false;
+    let mut features = None;
+    let mut i = 0;
+
+    while i < args.len() {
+        match args[i].as_str() {
+            "--release" => release = true,
+            "--features" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    return Err("--features requires a value".to_string());
+                };
+                features = Some(val.clone());
+            }
+            arg if arg.starts_with("--features=") => {
+                features = Some(arg["--features=".len()..].to_string());
+            }
+            other => return Err(format!("unknown build-kernel flag: {other}")),
+        }
+        i += 1;
+    }
+
+    Ok(BuildKernelOptions { release, features })
+}
+
 fn cmd_build_kernel(args: &[String]) -> ExitCode {
-    let release = args.iter().any(|a| a == "--release");
+    let opts = match parse_build_kernel_args(args) {
+        Ok(o) => o,
+        Err(msg) => {
+            eprintln!("[FAIL] {msg}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    match build_kernel(&opts) {
+        Ok(kernel_path) => {
+            let size = fs::metadata(&kernel_path).map(|m| m.len()).unwrap_or(0);
+            println!(
+                "[OK] Built higher-half ELF64 kernel: {} ({size} bytes)",
+                kernel_path.display()
+            );
+            ExitCode::SUCCESS
+        }
+        Err(msg) => {
+            eprintln!("[FAIL] {msg}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn build_kernel(opts: &BuildKernelOptions) -> Result<PathBuf, String> {
     let root = workspace_root();
 
     let mut cmd = Command::new("cargo");
@@ -205,8 +228,12 @@ fn cmd_build_kernel(args: &[String]) -> ExitCode {
         .arg("-Z")
         .arg("build-std-features=compiler-builtins-mem");
 
-    if release {
+    if opts.release {
         cmd.arg("--release");
+    }
+
+    if let Some(features) = &opts.features {
+        cmd.arg("--features").arg(features);
     }
 
     cmd.env(
@@ -214,38 +241,142 @@ fn cmd_build_kernel(args: &[String]) -> ExitCode {
         "-C code-model=kernel -C relocation-model=static",
     );
 
-    let status = match cmd.status() {
-        Ok(s) => s,
-        Err(err) => {
-            eprintln!("Failed to execute cargo build: {err}");
-            return ExitCode::FAILURE;
-        }
-    };
+    let status = cmd
+        .status()
+        .map_err(|e| format!("Failed to execute cargo build: {e}"))?;
 
     if !status.success() {
-        return ExitCode::FAILURE;
+        return Err("cargo build for tsundoku-kernel failed".to_string());
     }
 
-    let profile = if release { "release" } else { "debug" };
+    let profile = if opts.release { "release" } else { "debug" };
     let kernel_path = root
         .join("target")
         .join(TARGET_TRIPLE)
         .join(profile)
         .join("tsundoku-kernel");
 
-    match verify_elf64_x86_64(&kernel_path) {
-        Ok(size) => {
-            println!(
-                "[OK] Built higher-half ELF64 kernel: {} ({size} bytes)",
-                kernel_path.display()
-            );
-            ExitCode::SUCCESS
-        }
+    verify_elf64_x86_64(&kernel_path)?;
+    Ok(kernel_path)
+}
+
+fn cmd_run(args: &[String]) -> ExitCode {
+    let release = args.iter().any(|a| a == "--release");
+    let root = workspace_root();
+
+    let kernel_path = match build_kernel(&BuildKernelOptions {
+        release,
+        features: None,
+    }) {
+        Ok(p) => p,
         Err(msg) => {
-            eprintln!("[FAIL] Kernel artifact verification failed: {msg}");
+            eprintln!("[FAIL] {msg}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let limine_efi = match limine_fetch::ensure_limine_uefi(&root) {
+        Ok(p) => p,
+        Err(msg) => {
+            eprintln!("[FAIL] {msg}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let esp_dir = match esp::stage_esp(&root, &kernel_path, &limine_efi) {
+        Ok(p) => p,
+        Err(msg) => {
+            eprintln!("[FAIL] {msg}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    match run_qemu(&root, &esp_dir, QemuMode::Run, Duration::MAX) {
+        Ok(_) => ExitCode::SUCCESS,
+        Err(msg) => {
+            eprintln!("[FAIL] {msg}");
             ExitCode::FAILURE
         }
     }
+}
+
+fn cmd_test(args: &[String]) -> ExitCode {
+    let release = args.iter().any(|a| a == "--release");
+    let root = workspace_root();
+
+    let kernel_path = match build_kernel(&BuildKernelOptions {
+        release,
+        features: Some("self-test".to_string()),
+    }) {
+        Ok(p) => p,
+        Err(msg) => {
+            eprintln!("[FAIL] {msg}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let limine_efi = match limine_fetch::ensure_limine_uefi(&root) {
+        Ok(p) => p,
+        Err(msg) => {
+            eprintln!("[FAIL] {msg}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let esp_dir = match esp::stage_esp(&root, &kernel_path, &limine_efi) {
+        Ok(p) => p,
+        Err(msg) => {
+            eprintln!("[FAIL] {msg}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    println!("[INFO] Running headless QEMU self-test oracle (timeout 30s)...");
+    let outcome = match run_qemu(&root, &esp_dir, QemuMode::Test, QEMU_TEST_TIMEOUT) {
+        Ok(o) => o,
+        Err(msg) => {
+            eprintln!("[FAIL] {msg}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    println!("--- QEMU COM1 Serial Output ---");
+    print!("{}", outcome.serial_output);
+    if !outcome.serial_output.ends_with('\n') {
+        println!();
+    }
+    println!("-------------------------------");
+
+    if !outcome.stderr_output.trim().is_empty() {
+        eprintln!("--- QEMU stderr ---\n{}\n-------------------", outcome.stderr_output);
+    }
+
+    if outcome.timed_out {
+        eprintln!("[FAIL] QEMU self-test timed out after {}s", QEMU_TEST_TIMEOUT.as_secs());
+        return ExitCode::FAILURE;
+    }
+
+    if outcome.status_code != Some(QEMU_EXIT_SUCCESS_CODE) {
+        eprintln!(
+            "[FAIL] Expected QEMU isa-debug-exit status {QEMU_EXIT_SUCCESS_CODE}, got {:?}",
+            outcome.status_code
+        );
+        return ExitCode::FAILURE;
+    }
+
+    let missing: Vec<&str> = REQUIRED_TEST_MARKERS
+        .iter()
+        .copied()
+        .filter(|marker| !outcome.serial_output.contains(marker))
+        .collect();
+
+    if !missing.is_empty() {
+        eprintln!("[FAIL] Missing expected serial test markers: {missing:?}");
+        return ExitCode::FAILURE;
+    }
+
+    println!("[OK] QEMU oracle verified all M1 Ring 0 self-tests!");
+    ExitCode::SUCCESS
 }
 
 fn verify_elf64_x86_64(path: &Path) -> Result<u64, String> {
@@ -264,7 +395,9 @@ fn verify_elf64_x86_64(path: &Path) -> Result<u64, String> {
     }
     let e_machine = u16::from_le_bytes([data[18], data[19]]);
     if e_machine != 0x003E {
-        return Err(format!("expected x86_64 e_machine=0x003E, got 0x{e_machine:04X}"));
+        return Err(format!(
+            "expected x86_64 e_machine=0x003E, got 0x{e_machine:04X}"
+        ));
     }
     Ok(data.len() as u64)
 }
