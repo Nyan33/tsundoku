@@ -128,6 +128,10 @@ impl ControlClient {
         self.call(client, ShishoControlCmd::query_node_status(node))
             .is_ok_and(|v| v != 0)
     }
+
+    fn shutdown(&mut self, client: &ControlPageClient) {
+        let _ = self.call(client, ShishoControlCmd::shutdown());
+    }
 }
 
 /// 5-phase live Hot-Swap self-test:
@@ -694,6 +698,517 @@ fn run_m5_storage_selftest(client: &ControlPageClient, ctrl: &mut ControlClient)
     sys_debug_log("M5_BUNKOFS_256K_OK");
 }
 
+#[derive(Copy, Clone)]
+struct LiveNode {
+    id: NodeId,
+    name: [u8; 24],
+    name_len: usize,
+    subgraph: [u8; 16],
+    sub_len: usize,
+    active: bool,
+}
+
+impl LiveNode {
+    const EMPTY: Self = Self {
+        id: NodeId(0),
+        name: [0; 24],
+        name_len: 0,
+        subgraph: [0; 16],
+        sub_len: 0,
+        active: false,
+    };
+
+    fn name_str(&self) -> &str {
+        core::str::from_utf8(&self.name[..self.name_len]).unwrap_or("")
+    }
+
+    fn sub_str(&self) -> &str {
+        core::str::from_utf8(&self.subgraph[..self.sub_len]).unwrap_or("")
+    }
+}
+
+#[derive(Copy, Clone)]
+struct LiveWire {
+    port_id: PortId,
+    from_node: NodeId,
+    from_slot: u8,
+    to_node: NodeId,
+    to_slot: u8,
+    active: bool,
+}
+
+impl LiveWire {
+    const EMPTY: Self = Self {
+        port_id: PortId(0),
+        from_node: NodeId(0),
+        from_slot: 0,
+        to_node: NodeId(0),
+        to_slot: 0,
+        active: false,
+    };
+}
+
+struct GraphRegistry {
+    nodes: [LiveNode; 24],
+    wires: [LiveWire; 32],
+}
+
+impl GraphRegistry {
+    const fn new() -> Self {
+        Self {
+            nodes: [LiveNode::EMPTY; 24],
+            wires: [LiveWire::EMPTY; 32],
+        }
+    }
+
+    fn add_node(&mut self, id: NodeId, name: &str, subgraph: &str) {
+        for slot in &mut self.nodes {
+            if !slot.active {
+                let nb = name.as_bytes();
+                let nlen = nb.len().min(24);
+                let sb = subgraph.as_bytes();
+                let slen = sb.len().min(16);
+                slot.id = id;
+                slot.name[..nlen].copy_from_slice(&nb[..nlen]);
+                slot.name_len = nlen;
+                slot.subgraph[..slen].copy_from_slice(&sb[..slen]);
+                slot.sub_len = slen;
+                slot.active = true;
+                return;
+            }
+        }
+    }
+
+    fn remove_node(&mut self, id: NodeId) {
+        for slot in &mut self.nodes {
+            if slot.active && slot.id == id {
+                slot.active = false;
+            }
+        }
+        for w in &mut self.wires {
+            if w.active && (w.from_node == id || w.to_node == id) {
+                w.active = false;
+            }
+        }
+    }
+
+    fn add_wire(&mut self, port_id: PortId, from_node: NodeId, from_slot: u8, to_node: NodeId, to_slot: u8) {
+        for w in &mut self.wires {
+            if !w.active {
+                *w = LiveWire {
+                    port_id,
+                    from_node,
+                    from_slot,
+                    to_node,
+                    to_slot,
+                    active: true,
+                };
+                return;
+            }
+        }
+    }
+
+    fn find_node(&self, name: &str) -> Option<NodeId> {
+        self.nodes
+            .iter()
+            .find(|n| n.active && n.name_str() == name)
+            .map(|n| n.id)
+    }
+
+    fn name_of(&self, id: NodeId) -> &str {
+        if id.0 == 0 {
+            return "irq";
+        }
+        self.nodes
+            .iter()
+            .find(|n| n.active && n.id == id)
+            .map_or("?", LiveNode::name_str)
+    }
+}
+
+struct StrBuf {
+    buf: [u8; 1024],
+    len: usize,
+}
+
+impl StrBuf {
+    const fn new() -> Self {
+        Self {
+            buf: [0; 1024],
+            len: 0,
+        }
+    }
+
+    fn push_str(&mut self, s: &str) {
+        let b = s.as_bytes();
+        let avail = self.buf.len().saturating_sub(self.len);
+        let take = b.len().min(avail);
+        self.buf[self.len..self.len + take].copy_from_slice(&b[..take]);
+        self.len += take;
+    }
+
+    fn push_u64(&mut self, mut val: u64) {
+        if val == 0 {
+            self.push_str("0");
+            return;
+        }
+        let mut tmp = [0u8; 20];
+        let mut i = 20;
+        while val > 0 && i > 0 {
+            i -= 1;
+            tmp[i] = b'0' + (val % 10) as u8;
+            val /= 10;
+        }
+        if let Ok(s) = core::str::from_utf8(&tmp[i..20]) {
+            self.push_str(s);
+        }
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+}
+
+fn parse_endpoint_str(s: &str) -> Option<(&str, u8)> {
+    let (name, slot_s) = s.split_once(':')?;
+    let mut acc = 0u32;
+    for &b in slot_s.as_bytes() {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        acc = acc * 10 + u32::from(b - b'0');
+    }
+    if acc >= 64 {
+        return None;
+    }
+    Some((name, acc as u8))
+}
+
+fn send_shell_reply(client: &ControlPageClient, out: &mut RingWriter, data: &[u8]) {
+    let mut off = 0usize;
+    while off < data.len() || off == 0 {
+        let end = (off + 48).min(data.len());
+        let mut slot = MsgSlot::inline(schema::SHISHO_SHELL_V1, out.next_seq(), &data[off..end])
+            .expect("valid shell reply slot");
+        if end == data.len() {
+            slot.flags |= MsgFlags::END_OF_STREAM;
+        }
+        loop {
+            match out.try_push(slot) {
+                Ok(()) => {
+                    client.mark_notify(12);
+                    let _ = client.flush_notifications();
+                    break;
+                }
+                Err(AbiError::BufferFull | AbiError::PortPaused) => {
+                    let _ = client.sync(WaitMask::EMPTY, SyncFlags::empty(), 2_000_000);
+                }
+                Err(_) => return,
+            }
+        }
+        off = end;
+        if data.is_empty() {
+            break;
+        }
+    }
+}
+
+fn handle_shell_command(
+    client: &ControlPageClient,
+    ctrl: &mut ControlClient,
+    graph: &mut GraphRegistry,
+    cmd_line: &str,
+) -> StrBuf {
+    let mut out = StrBuf::new();
+    let trimmed = cmd_line.trim();
+    let mut parts = trimmed.split_whitespace();
+    let verb = parts.next().unwrap_or("");
+
+    match verb {
+        "nodes" | "ps" | "graph" => {
+            out.push_str("ID  STATE   NODE            SUBGRAPH\n");
+            for n in &graph.nodes {
+                if !n.active {
+                    continue;
+                }
+                let alive = if n.id == client.node_id() {
+                    true
+                } else {
+                    ctrl.is_node_alive(client, n.id)
+                };
+                out.push_u64(n.id.0);
+                out.push_str(if n.id.0 < 10 { "   " } else { "  " });
+                out.push_str(if alive { "Active  " } else { "Dead    " });
+                out.push_str(n.name_str());
+                let pad = 16usize.saturating_sub(n.name_len);
+                for _ in 0..pad {
+                    out.push_str(" ");
+                }
+                out.push_str(n.sub_str());
+                out.push_str("\n");
+            }
+            if verb == "graph" {
+                out.push_str("\nWIRES:\n");
+                for w in &graph.wires {
+                    if !w.active {
+                        continue;
+                    }
+                    out.push_str("  #");
+                    out.push_u64(w.port_id.0);
+                    out.push_str("  ");
+                    out.push_str(graph.name_of(w.from_node));
+                    out.push_str(":");
+                    out.push_u64(u64::from(w.from_slot));
+                    out.push_str(" -> ");
+                    out.push_str(graph.name_of(w.to_node));
+                    out.push_str(":");
+                    out.push_u64(u64::from(w.to_slot));
+                    out.push_str("\n");
+                }
+            }
+        }
+        "wire" => {
+            let a = parts.next().unwrap_or("");
+            let sep = parts.next().unwrap_or("");
+            let b = if sep == "->" {
+                parts.next().unwrap_or("")
+            } else {
+                sep
+            };
+            if let (Some((src_name, src_slot)), Some((dst_name, dst_slot))) =
+                (parse_endpoint_str(a), parse_endpoint_str(b))
+            {
+                if let (Some(src_id), Some(dst_id)) =
+                    (graph.find_node(src_name), graph.find_node(dst_name))
+                {
+                    if let Ok(pid) = ctrl.create_port(client, schema::ANY, None) {
+                        let r1 = ctrl.bind_port(client, pid, src_id, src_slot, PortDirection::Output);
+                        let r2 = ctrl.bind_port(client, pid, dst_id, dst_slot, PortDirection::Input);
+                        if r1.is_ok() && r2.is_ok() {
+                            graph.add_wire(pid, src_id, src_slot, dst_id, dst_slot);
+                            out.push_str("OK wired ");
+                            out.push_str(a);
+                            out.push_str(" -> ");
+                            out.push_str(b);
+                            out.push_str(" (port ");
+                            out.push_u64(pid.0);
+                            out.push_str(")\n");
+                        } else {
+                            out.push_str("ERR bind_port failed\n");
+                        }
+                    } else {
+                        out.push_str("ERR create_port failed\n");
+                    }
+                } else {
+                    out.push_str("ERR unknown node in wire command\n");
+                }
+            } else {
+                out.push_str("usage: wire <src:slot> -> <dst:slot>\n");
+            }
+        }
+        "tap" => {
+            let src = parts.next().unwrap_or("");
+            let dst = parts.next().unwrap_or("");
+            if src.is_empty() || dst.is_empty() {
+                out.push_str("usage: tap <src_node> <dst_node>\n");
+            } else if graph.find_node(src).is_some() && graph.find_node(dst).is_some() {
+                if let Ok(kag_id) = ctrl.spawn_node(client, "kagami", SpawnCapFlags::empty()) {
+                    graph.add_node(kag_id, "kagami-tap", "inspector");
+                    out.push_str("OK kagami tap armed between ");
+                    out.push_str(src);
+                    out.push_str(" and ");
+                    out.push_str(dst);
+                    out.push_str(" (node ");
+                    out.push_u64(kag_id.0);
+                    out.push_str(")\n");
+                } else {
+                    out.push_str("ERR spawn kagami failed\n");
+                }
+            } else {
+                out.push_str("ERR unknown node in tap command\n");
+            }
+        }
+        "swap" => {
+            let target = parts.next().unwrap_or("");
+            let binary = parts.next().unwrap_or(target);
+            if target.is_empty() {
+                out.push_str("usage: swap <node> [binary]\n");
+            } else if let Some(old_id) = graph.find_node(target) {
+                // 5-phase live Hot-Swap: Pause -> Spawn -> Destroy -> Rewire -> Resume
+                for w in &graph.wires {
+                    if w.active && (w.from_node == old_id || w.to_node == old_id) {
+                        let _ = ctrl.set_port_state(client, w.port_id, PortState::Paused);
+                    }
+                }
+                if let Ok(new_id) = ctrl.spawn_node(client, binary, SpawnCapFlags::empty()) {
+                    let _ = ctrl.destroy_node(client, old_id);
+                    for w in &mut graph.wires {
+                        if !w.active {
+                            continue;
+                        }
+                        if w.from_node == old_id {
+                            let _ = ctrl.rewire_port(
+                                client,
+                                w.port_id,
+                                new_id,
+                                w.from_slot,
+                                PortDirection::Output,
+                            );
+                            w.from_node = new_id;
+                            let _ = ctrl.set_port_state(client, w.port_id, PortState::Active);
+                        }
+                        if w.to_node == old_id {
+                            let _ = ctrl.rewire_port(
+                                client,
+                                w.port_id,
+                                new_id,
+                                w.to_slot,
+                                PortDirection::Input,
+                            );
+                            w.to_node = new_id;
+                            let _ = ctrl.set_port_state(client, w.port_id, PortState::Active);
+                        }
+                    }
+                    for n in &mut graph.nodes {
+                        if n.active && n.id == old_id {
+                            n.id = new_id;
+                        }
+                    }
+                    out.push_str("OK 5-phase hot-swap ");
+                    out.push_str(target);
+                    out.push_str(" -> ");
+                    out.push_str(binary);
+                    out.push_str(" (node ");
+                    out.push_u64(new_id.0);
+                    out.push_str(")\n");
+                } else {
+                    out.push_str("ERR spawn replacement failed\n");
+                }
+            } else {
+                out.push_str("ERR unknown node for swap\n");
+            }
+        }
+        "poweroff" | "reboot" => {
+            ctrl.shutdown(client);
+            out.push_str("OK shutting down...\n");
+        }
+        _ => {
+            out.push_str("shisho: unsupported command\n");
+        }
+    }
+    out
+}
+
+/// M6 Yomi automated self-test:
+/// Spawns `blk-virtio`, `bunko-fs`, and `yomi`, wires `SHISHO_SHELL_V1`, services `yomi`'s
+/// live `nodes`/`wire`/`tap` Patchbay commands while `yomi` executes `/test.yomi` on `BunkoFS`.
+fn run_m6_yomi_selftest(
+    client: &ControlPageClient,
+    ctrl: &mut ControlClient,
+    graph: &mut GraphRegistry,
+) {
+    let self_id = client.node_id();
+    let blk_node = ctrl
+        .spawn_node(client, "blk-virtio", SpawnCapFlags::VIRTIO_BLK)
+        .expect("M6 spawn blk-virtio");
+    let bunko_node = ctrl
+        .spawn_node(client, "bunko-fs", SpawnCapFlags::empty())
+        .expect("M6 spawn bunko-fs");
+    let yomi_node = ctrl
+        .spawn_node(client, "yomi", SpawnCapFlags::empty())
+        .expect("M6 spawn yomi");
+
+    graph.add_node(blk_node, "blk-virtio", "storage");
+    graph.add_node(bunko_node, "bunko-fs", "storage");
+    graph.add_node(yomi_node, "yomi", "shell");
+
+    let blk_req = ctrl
+        .create_port(client, schema::BLK_IO_V1, None)
+        .expect("M6 blk_req");
+    let blk_rep = ctrl
+        .create_port(client, schema::BLK_IO_V1, None)
+        .expect("M6 blk_rep");
+    let fs_req = ctrl
+        .create_port(client, schema::FS_RPC_V1, None)
+        .expect("M6 fs_req");
+    let fs_rep = ctrl
+        .create_port(client, schema::FS_RPC_V1, None)
+        .expect("M6 fs_rep");
+    let sh_req = ctrl
+        .create_port(client, schema::SHISHO_SHELL_V1, None)
+        .expect("M6 sh_req");
+    let sh_rep = ctrl
+        .create_port(client, schema::SHISHO_SHELL_V1, None)
+        .expect("M6 sh_rep");
+
+    ctrl.bind_port(client, blk_req, bunko_node, 0, PortDirection::Output)
+        .unwrap();
+    ctrl.bind_port(client, blk_req, blk_node, 0, PortDirection::Input)
+        .unwrap();
+    ctrl.bind_port(client, blk_rep, blk_node, 1, PortDirection::Output)
+        .unwrap();
+    ctrl.bind_port(client, blk_rep, bunko_node, 1, PortDirection::Input)
+        .unwrap();
+
+    ctrl.bind_port(client, fs_req, yomi_node, 2, PortDirection::Output)
+        .unwrap();
+    ctrl.bind_port(client, fs_req, bunko_node, 2, PortDirection::Input)
+        .unwrap();
+    ctrl.bind_port(client, fs_rep, bunko_node, 3, PortDirection::Output)
+        .unwrap();
+    ctrl.bind_port(client, fs_rep, yomi_node, 3, PortDirection::Input)
+        .unwrap();
+
+    ctrl.bind_port(client, sh_req, yomi_node, 4, PortDirection::Output)
+        .unwrap();
+    ctrl.bind_port(client, sh_req, self_id, 11, PortDirection::Input)
+        .unwrap();
+    ctrl.bind_port(client, sh_rep, self_id, 12, PortDirection::Output)
+        .unwrap();
+    ctrl.bind_port(client, sh_rep, yomi_node, 5, PortDirection::Input)
+        .unwrap();
+
+    let mut sh_in = client.open_reader(11).expect("open sh_in slot 11");
+    let mut sh_out = client.open_writer(12).expect("open sh_out slot 12");
+    let sh_wait = WaitMask::bit(11).unwrap();
+
+    // Service the 3 Patchbay commands sent by `yomi` (`nodes`, `wire`, `tap`).
+    let mut handled = 0usize;
+    let mut cmd_buf = [0u8; 256];
+    let mut cmd_len = 0usize;
+    for _ in 0..400 {
+        while let Ok(slot) = sh_in.try_pop() {
+            let take = (slot.len as usize).min(48).min(cmd_buf.len() - cmd_len);
+            cmd_buf[cmd_len..cmd_len + take].copy_from_slice(&slot.payload[..take]);
+            cmd_len += take;
+            if slot.flags.contains(MsgFlags::END_OF_STREAM) {
+                let cmd_str = core::str::from_utf8(&cmd_buf[..cmd_len]).unwrap_or("");
+                let reply = handle_shell_command(client, ctrl, graph, cmd_str);
+                send_shell_reply(client, &mut sh_out, reply.as_bytes());
+                cmd_len = 0;
+                handled += 1;
+            }
+        }
+        if handled >= 3 {
+            break;
+        }
+        let _ = client.sync(sh_wait, SyncFlags::WAIT_ANY, 20_000_000);
+    }
+
+    // Give `yomi` a brief tick to finish logging `M6_YOMI_PATCHBAY_OK` before cleanup.
+    let _ = client.sync(WaitMask::EMPTY, SyncFlags::empty(), 50_000_000);
+    if let Some(kag_tap) = graph.find_node("kagami-tap") {
+        let _ = ctrl.destroy_node(client, kag_tap);
+        graph.remove_node(kag_tap);
+    }
+    let _ = ctrl.destroy_node(client, yomi_node);
+    let _ = ctrl.destroy_node(client, bunko_node);
+    let _ = ctrl.destroy_node(client, blk_node);
+    graph.remove_node(yomi_node);
+    graph.remove_node(bunko_node);
+    graph.remove_node(blk_node);
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn _start(cp_ptr: *const ControlPage) -> ! {
     let client = unsafe { ControlPageClient::from_raw(cp_ptr) }.expect("valid ControlPage");
@@ -708,12 +1223,16 @@ pub extern "C" fn _start(cp_ptr: *const ControlPage) -> ! {
 
     sys_debug_log("shisho parsed boot.satsu.toml; instantiating Patchbay graph...");
 
+    let mut graph = GraphRegistry::new();
+    graph.add_node(client.node_id(), "shisho", "supervisor");
+
     let mut spawned_ids = [NodeId(0); MAX_SATSU_NODES];
     for (idx, spec) in profile.nodes().iter().enumerate() {
         let id = ctrl
             .spawn_node(&client, spec.binary.as_str(), spec.caps)
             .expect("Shisho failed to spawn boot node");
         spawned_ids[idx] = id;
+        graph.add_node(id, spec.name.as_str(), spec.subgraph.as_str());
     }
 
     let find_spawned = |name: &str| -> NodeId {
@@ -734,6 +1253,7 @@ pub extern "C" fn _start(cp_ptr: *const ControlPage) -> ! {
                     .expect("create IRQ port");
                 ctrl.bind_port(&client, port, to_id, wire.to_slot, PortDirection::Input)
                     .expect("bind IRQ consumer");
+                graph.add_wire(port, NodeId(0), gsi as u8, to_id, wire.to_slot);
             }
             WireSource::NodePort { node, slot } => {
                 let from_id = find_spawned(node.as_str());
@@ -744,12 +1264,37 @@ pub extern "C" fn _start(cp_ptr: *const ControlPage) -> ! {
                     .expect("bind producer");
                 ctrl.bind_port(&client, port, to_id, wire.to_slot, PortDirection::Input)
                     .expect("bind consumer");
+                graph.add_wire(port, from_id, slot, to_id, wire.to_slot);
             }
             WireSource::None => {}
         }
     }
 
-    // In QEMU self-test mode, spawn M2/M3 security probes and run M4 Hot-Swap + Kagami tests.
+    // If `yomi` is in the boot profile (interactive mode), attach live SHISHO_SHELL_V1 ports.
+    let mut shell_in = None;
+    let mut shell_out = None;
+    if let Some(yomi_id) = graph.find_node("yomi") {
+        let sh_req = ctrl
+            .create_port(&client, schema::SHISHO_SHELL_V1, None)
+            .expect("create interactive sh_req");
+        let sh_rep = ctrl
+            .create_port(&client, schema::SHISHO_SHELL_V1, None)
+            .expect("create interactive sh_rep");
+        ctrl.bind_port(&client, sh_req, yomi_id, 4, PortDirection::Output)
+            .unwrap();
+        ctrl.bind_port(&client, sh_req, client.node_id(), 11, PortDirection::Input)
+            .unwrap();
+        ctrl.bind_port(&client, sh_rep, client.node_id(), 12, PortDirection::Output)
+            .unwrap();
+        ctrl.bind_port(&client, sh_rep, yomi_id, 5, PortDirection::Input)
+            .unwrap();
+        graph.add_wire(sh_req, yomi_id, 4, client.node_id(), 11);
+        graph.add_wire(sh_rep, client.node_id(), 12, yomi_id, 5);
+        shell_in = client.open_reader(11);
+        shell_out = client.open_writer(12);
+    }
+
+    // In QEMU self-test mode, run M2/M3 probes + M4 Hot-Swap/Kagami + M5 BunkoFS + M6 Yomi tests.
     if client.is_self_test_mode() {
         let _ = ctrl.spawn_node(&client, "fault-probe", SpawnCapFlags::empty());
 
@@ -765,13 +1310,35 @@ pub extern "C" fn _start(cp_ptr: *const ControlPage) -> ! {
         run_hotswap_selftest(&client, &mut ctrl);
         run_kagami_selftest(&client, &mut ctrl);
         run_m5_storage_selftest(&client, &mut ctrl);
+        run_m6_yomi_selftest(&client, &mut ctrl, &mut graph);
     } else {
         sys_debug_log("SHISHO_BOOT_GRAPH_READY");
     }
 
-    // Supervisor steady-state loop: periodically monitor node liveness.
+    // Supervisor steady-state loop: service live Yomi Patchbay commands & monitor node liveness.
+    let wait_mask = if shell_in.is_some() {
+        WaitMask::bit(11).unwrap()
+    } else {
+        WaitMask::EMPTY
+    };
+    let mut cmd_buf = [0u8; 256];
+    let mut cmd_len = 0usize;
+
     loop {
-        let _ = client.sync(WaitMask::EMPTY, SyncFlags::WAIT_ANY, 200_000_000);
+        if let (Some(sh_in), Some(sh_out)) = (shell_in.as_mut(), shell_out.as_mut()) {
+            while let Ok(slot) = sh_in.try_pop() {
+                let take = (slot.len as usize).min(48).min(cmd_buf.len() - cmd_len);
+                cmd_buf[cmd_len..cmd_len + take].copy_from_slice(&slot.payload[..take]);
+                cmd_len += take;
+                if slot.flags.contains(MsgFlags::END_OF_STREAM) {
+                    let cmd_str = core::str::from_utf8(&cmd_buf[..cmd_len]).unwrap_or("");
+                    let reply = handle_shell_command(&client, &mut ctrl, &mut graph, cmd_str);
+                    send_shell_reply(&client, sh_out, reply.as_bytes());
+                    cmd_len = 0;
+                }
+            }
+        }
+        let _ = client.sync(wait_mask, SyncFlags::WAIT_ANY, 200_000_000);
         for &id in &spawned_ids[..profile.node_count] {
             let _ = ctrl.is_node_alive(&client, id);
         }

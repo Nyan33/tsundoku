@@ -1,8 +1,8 @@
-# Tsundoku OS Default Boot Graph Profile (Satsu)
-# Parsed in Ring 3 by the Shisho graph supervisor at boot.
+# Tsundoku OS Interactive Boot Graph Profile (Satsu M6)
+# Parsed in Ring 3 by Shisho: boots Yomi graph shell over BunkoFS v1 + VirtIO-Blk + ANSI fb-console.
 
 [profile]
-name = "boot-default"
+name = "boot-yomi"
 
 [[node]]
 name = "kbd-ps2"
@@ -12,10 +12,23 @@ restart = "always"
 caps = ["ps2"]
 
 [[node]]
-name = "router-demo"
-binary = "router-demo"
-subgraph = "console"
-restart = "on-crash"
+name = "blk-virtio"
+binary = "blk-virtio"
+subgraph = "storage"
+restart = "always"
+caps = ["virtio_blk"]
+
+[[node]]
+name = "bunko-fs"
+binary = "bunko-fs"
+subgraph = "storage"
+restart = "always"
+
+[[node]]
+name = "yomi"
+binary = "yomi"
+subgraph = "shell"
+restart = "always"
 
 [[node]]
 name = "fb-console"
@@ -31,20 +44,30 @@ schema = "tsundoku.hw.irq.v1"
 
 [[wire]]
 from = "kbd-ps2:1"
-to = "router-demo:0"
+to = "yomi:0"
 schema = "tsundoku.input.key.v1"
 
 [[wire]]
-from = "router-demo:1"
+from = "yomi:1"
 to = "fb-console:0"
 schema = "tsundoku.console.text.v1"
 
 [[wire]]
-from = "router-demo:2"
-to = "fb-console:1"
-schema = "tsundoku.gfx.framebuffer.v1"
+from = "bunko-fs:0"
+to = "blk-virtio:0"
+schema = "tsundoku.blk.io.v1"
 
 [[wire]]
-from = "fb-console:2"
-to = "router-demo:3"
-schema = "tsundoku.gfx.framebuffer.v1"
+from = "blk-virtio:1"
+to = "bunko-fs:1"
+schema = "tsundoku.blk.io.v1"
+
+[[wire]]
+from = "yomi:2"
+to = "bunko-fs:2"
+schema = "tsundoku.fs.rpc.v1"
+
+[[wire]]
+from = "bunko-fs:3"
+to = "yomi:3"
+schema = "tsundoku.fs.rpc.v1"

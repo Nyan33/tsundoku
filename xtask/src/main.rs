@@ -60,6 +60,8 @@ const REQUIRED_TEST_MARKERS: &[&str] = &[
     "[TEST] PASS: m5_bunkofs_subtree_cap",
     "[TEST] PASS: m5_bunkofs_fsdelta",
     "[TEST] PASS: m5_bunkofs_256k_persist",
+    "[TEST] PASS: m6_yomi_script",
+    "[TEST] PASS: m6_yomi_patchbay",
     "[TEST] ALL PASSED",
 ];
 
@@ -99,7 +101,7 @@ fn print_usage() {
          \tcargo xtask build-nodes [--release]                   Build Ring 3 Patchbay node ELF64 binaries\n\
          \tcargo xtask mkfs-bunko [--output PATH] [--size-mb N]  Generate a populated 64-bit BunkoFS v1 disk image\n\
          \tcargo xtask run [--release]                           Boot Hon + Ring 3 nodes in QEMU (UEFI/Limine)\n\
-         \tcargo xtask test [--release]                          Run headless QEMU M1–M5 self-test oracle"
+         \tcargo xtask test [--release]                          Run headless QEMU M1–M6 self-test oracle"
     );
 }
 
@@ -508,12 +510,15 @@ fn cmd_test(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let boot_satsu = root.join("configs").join("boot.satsu.toml");
-    if !boot_satsu.exists() {
-        eprintln!("[FAIL] Missing Satsu boot profile: {}", boot_satsu.display());
+    let selftest_satsu = root.join("configs").join("selftest.satsu.toml");
+    if !selftest_satsu.exists() {
+        eprintln!(
+            "[FAIL] Missing Satsu self-test profile: {}",
+            selftest_satsu.display()
+        );
         return ExitCode::FAILURE;
     }
-    modules.push(("boot.satsu.toml", boot_satsu));
+    modules.push(("boot.satsu.toml", selftest_satsu));
 
     let limine_efi = match limine_fetch::ensure_limine_uefi(&root) {
         Ok(p) => p,
@@ -537,7 +542,7 @@ fn cmd_test(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    println!("[INFO] Running headless QEMU M1–M5 self-test oracle (timeout 30s)...");
+    println!("[INFO] Running headless QEMU M1–M6 self-test oracle (timeout 30s)...");
     let outcome = match run_qemu(
         &root,
         &esp_dir,
@@ -609,7 +614,7 @@ fn cmd_test(args: &[String]) -> ExitCode {
         "[OK] Host verified persisted /home/user/bench256k.bin on VirtIO-Blk disk (256 KiB, CRC32C=0x{expected_crc:08X})"
     );
 
-    println!("[OK] QEMU oracle verified all M1–M5 Ring 0, Ring 3 Zero-Copy, Shisho/Kagami & BunkoFS tests!");
+    println!("[OK] QEMU oracle verified all M1–M6 Ring 0, Zero-Copy, Shisho, BunkoFS & Yomi tests!");
     ExitCode::SUCCESS
 }
 

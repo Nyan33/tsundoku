@@ -253,6 +253,10 @@ pub fn spawn_user_node_ext(
             if let Some(dev) = pci_dev {
                 (*cp_hhdm).pci_dev = dev;
             }
+            #[cfg(feature = "self-test")]
+            {
+                (*cp_hhdm).boot_flags |= ControlPage::BOOT_FLAG_SELF_TEST;
+            }
         }
 
         sched.tasks.push(Box::new(Task {

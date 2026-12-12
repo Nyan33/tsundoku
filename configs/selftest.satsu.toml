@@ -1,0 +1,51 @@
+# Tsundoku OS QEMU Self-Test Boot Graph Profile (Satsu)
+# Used by `cargo xtask test` to verify M2/M3 keyboard->router-demo<->fb-console
+# pipeline alongside M4 Hot-Swap/Kagami, M5 BunkoFS, and M6 Yomi integration tests.
+
+[profile]
+name = "selftest-m6"
+
+[[node]]
+name = "kbd-ps2"
+binary = "kbd-ps2"
+subgraph = "input"
+restart = "always"
+caps = ["ps2"]
+
+[[node]]
+name = "router-demo"
+binary = "router-demo"
+subgraph = "console"
+restart = "on-crash"
+
+[[node]]
+name = "fb-console"
+binary = "fb-console"
+subgraph = "display"
+restart = "always"
+caps = ["framebuffer"]
+
+[[wire]]
+from = "irq:1"
+to = "kbd-ps2:0"
+schema = "tsundoku.hw.irq.v1"
+
+[[wire]]
+from = "kbd-ps2:1"
+to = "router-demo:0"
+schema = "tsundoku.input.key.v1"
+
+[[wire]]
+from = "router-demo:1"
+to = "fb-console:0"
+schema = "tsundoku.console.text.v1"
+
+[[wire]]
+from = "router-demo:2"
+to = "fb-console:1"
+schema = "tsundoku.gfx.framebuffer.v1"
+
+[[wire]]
+from = "fb-console:2"
+to = "router-demo:3"
+schema = "tsundoku.gfx.framebuffer.v1"

@@ -328,6 +328,23 @@ fn test_m2_ring3_graph(graph: BootGraph, primary_fb: Option<BootFramebuffer>) {
         crate::kprintln!("[TEST] PASS: m5_bunkofs_subtree_cap");
         crate::kprintln!("[TEST] PASS: m5_bunkofs_fsdelta");
         crate::kprintln!("[TEST] PASS: m5_bunkofs_256k_persist");
+
+        let m6_start = apic::ticks();
+        while !ipc::ORACLE_M6_YOMI_SCRIPT_OK.load(Ordering::SeqCst)
+            || !ipc::ORACLE_M6_YOMI_PATCHBAY_OK.load(Ordering::SeqCst)
+        {
+            if apic::ticks() - m6_start > 800 {
+                panic!(
+                    "Timed out waiting for M6 Yomi tests (script={}, patchbay={})",
+                    ipc::ORACLE_M6_YOMI_SCRIPT_OK.load(Ordering::SeqCst),
+                    ipc::ORACLE_M6_YOMI_PATCHBAY_OK.load(Ordering::SeqCst),
+                );
+            }
+            sched::yield_now();
+            hal::halt();
+        }
+        crate::kprintln!("[TEST] PASS: m6_yomi_script");
+        crate::kprintln!("[TEST] PASS: m6_yomi_patchbay");
     }
 
     sched::set_active(false);

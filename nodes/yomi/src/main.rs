@@ -389,6 +389,8 @@ pub extern "C" fn _start(cp_ptr: *const ControlPage) -> ! {
     // Automated M6 QEMU self-test mode: run `test.yomi` + Patchbay `nodes`/`wire`/`tap` commands.
     if host.client.is_self_test_mode() {
         let (st, out) = shell.eval_line_captured(&mut host, "run /test.yomi; echo STATUS:$?");
+        let dbg = format!("yomi script st={st} out={}", out.trim());
+        sys_debug_log(&dbg);
         if st == 0 && out.contains("hello tsundoku") {
             sys_debug_log("M6_YOMI_SCRIPT_OK");
         }
@@ -397,8 +399,15 @@ pub extern "C" fn _start(cp_ptr: *const ControlPage) -> ! {
             shell.eval_line_captured(&mut host, "cat /demo/hello.txt | grep tsundoku");
         if st2 == 0 && out2.trim() == "hello tsundoku" {
             let (st_n, out_n) = shell.eval_line_captured(&mut host, "nodes");
-            let (st_w, out_w) = shell.eval_line_captured(&mut host, "wire yomi:1 -> fb-console:0");
+            let (st_w, out_w) = shell.eval_line_captured(&mut host, "wire yomi:6 -> fb-console:4");
             let (st_t, out_t) = shell.eval_line_captured(&mut host, "tap kbd-ps2 router-demo");
+            let dbg2 = format!(
+                "yomi pb n=({st_n},{}) w=({st_w},{}) t=({st_t},{})",
+                out_n.contains("bunko-fs"),
+                out_w.trim(),
+                out_t.trim()
+            );
+            sys_debug_log(&dbg2);
             if st_n == 0
                 && out_n.contains("bunko-fs")
                 && st_w == 0
