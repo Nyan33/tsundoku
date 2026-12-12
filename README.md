@@ -49,8 +49,10 @@ tsundoku/
 │   ├── pci-bus/               # Ring 3 PCI bus enumerator (IoPortCap 0xCF8..=0xCFF)
 │   ├── blk-virtio/            # Ring 3 VirtIO-Blk PCI driver (BAR0 IoPortCap + DmaCap + Zero-Copy BLK_IO_V1)
 │   ├── blk-ram/               # Ring 3 in-memory fallback block device (BLK_IO_V1)
-│   ├── bunko-fs/              # Ring 3 64-bit BunkoFS v1 server (FS_RPC_V1, FS_DELTA_V1, SubtreeCap)
-│   ├── yomi/                  # Ring 3 interactive graph shell (bash ergonomics + BunkoFS + sysinfo + Patchbay)
+│   ├── bunko-fs/              # Ring 3 64-bit BunkoFS v2 server (FS_RPC_V1, FS_DELTA_V1, SubtreeCap, 128 KiB LRU)
+│   ├── nic-virtio/            # Ring 3 VirtIO-Net PCI NIC driver (IoPortCap + DmaCap + Zero-Copy NET_PACKET_V1)
+│   ├── net-stack/             # Ring 3 smoltcp TCP/IP stack (Ethernet, ARP, DHCPv4, ICMP, DNS, TCP, NET_RPC_V1)
+│   ├── yomi/                  # Ring 3 interactive multi-user graph shell (SHA-256 auth, fastfetch, BunkoFS, Net, Patchbay)
 │   ├── fude/                  # Ring 3 nano-style config & text editor over BunkoFS (`Ctrl+O`/`Ctrl+X`/`Ctrl+W`)
 │   ├── kbd-ps2/               # Ring 3 PS/2 keyboard driver (IoPortCap 0x60/0x64 + IrqCap 1)
 │   ├── router-demo/           # Ring 3 M2/M3 KeyEvent -> ConsoleText + Zero-Copy 64 KiB banner router
@@ -89,13 +91,13 @@ See [docs/ROADMAP.md](docs/ROADMAP.md) for concrete technical checklists and QEM
 | **M7** | Config Editor `Fude` *(✅)* | `nano`-style console TUI editor (`^O`/`^X`/`^W`/`^K`/`^U`), UTF-8, `.satsu.toml` & `.yomi` highlighting over `BunkoFS`. |
 | **M7.5** | Modern Kernel, macOS QoS & Multi-Core SMP *(✅)* | Full-screen `Fude` + QEMU `zoom-to-fit`, CMOS RTC (`date`), `dmesg`, `RDRAND`, CPUID `fastfetch`, 4-tier `NodeQos` + App Nap (`top`, `qos`, `pause`/`resume`, `kill`), `Shisho` watchdog, Limine SMP (`-smp 2`, per-CPU GDT/TSS/SYSCALL/LAPIC + IPI TLB shootdown), LTO `--release`. |
 | **M7.8** | Human-Centric `BunkoFS v2` *(✅)* | 128 KiB Ring 3 LRU block cache, Zero-Copy long-path RPCs, `/home/user/{Documents,Scripts,Trash}`, safe `rm` → `/Trash`, `trash`/`restore`, `tree`, `find`, `du`, `rm -r`. |
-| **M8** | Networking & Internet (`nic-virtio` + `smoltcp`) | Ring 3 `VirtIO-Net` driver (`NET_PACKET_V1`), `#![no_std]` `smoltcp` TCP/IP stack (`DHCP`, `ICMP`, `DNS`, `TCP`), `ip`/`ping`/`dns`/`curl` before GUI. |
+| **M8** | Networking & Internet (`nic-virtio` + `smoltcp`) *(✅)* | Ring 3 `VirtIO-Net` driver (`NET_PACKET_V1`), `#![no_std]` `smoltcp` TCP/IP stack (`DHCP`, `ICMP`, `DNS`, `TCP`), `ip`/`ping`/`dns`/`curl` before GUI. |
 | **M9** | **First GUI (`Byobu` + `Sumi`)** | **M9a**: mouse/display drivers, Zero-Copy `Kami` surfaces, `Sumi` terminal. **M9b**: Leopard-inspired skeuomorphism, `Hondana` dock, configurable left/right rounded-triangle Japanese traffic-light buttons, Patchbay overlay. |
 | **M10–M11** | Linux ELF & 3D/Wine | `FOREIGN_ABI` + `LinuxPersonality` (M10); `VirtIO-GPU` Venus/Vulkan, Wayland bridge & Wine (M11). |
 
 ---
 
-## Quick Start (Current Stage: M7.8)
+## Quick Start (Current Stage: M8 — Ready for M9 GUI)
 
 ```powershell
 # Verify installed toolchain (Rust nightly, x86_64-unknown-none, QEMU/OVMF)

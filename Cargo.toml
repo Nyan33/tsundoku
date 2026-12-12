@@ -15,6 +15,8 @@ members = [
     "nodes/blk-virtio",
     "nodes/blk-ram",
     "nodes/bunko-fs",
+    "nodes/nic-virtio",
+    "nodes/net-stack",
     "nodes/yomi",
     "nodes/fude",
     "nodes/kbd-ps2",
@@ -46,6 +48,18 @@ bitflags = { version = "2.13.2", default-features = false }
 limine = "0.5.0"
 linked_list_allocator = { version = "0.10.5", default-features = false, features = ["use_spin"] }
 spin = { version = "0.12.3", default-features = false, features = ["mutex", "spin_mutex", "once", "rwlock"] }
+smoltcp = { version = "0.12.0", default-features = false, features = [
+    "alloc",
+    "medium-ethernet",
+    "proto-ipv4",
+    "proto-dhcpv4",
+    "proto-dns",
+    "socket-dhcpv4",
+    "socket-dns",
+    "socket-icmp",
+    "socket-tcp",
+    "socket-udp",
+] }
 x86_64 = { version = "0.15.5", default-features = false, features = ["instructions", "abi_x86_interrupt"] }
 tsundoku-abi = { path = "crates/tsundoku-abi" }
 tsundoku-satsu = { path = "crates/tsundoku-satsu" }

@@ -2093,6 +2093,116 @@ fn run_m7_fude_selftest(client: &ControlPageClient, ctrl: &mut ControlClient) {
     let _ = ctrl.destroy_node(client, blk_node);
 }
 
+/// M8 Networking automated self-test:
+/// Spawns `nic-virtio` (`VirtIO-Net PCI`) + `net-stack` (`smoltcp`), wires Zero-Copy `NET_PACKET_V1`
+/// and `NET_RPC_V1`, verifies DHCP lease (`10.0.2.15`) and real ICMP Echo Reply from gateway `10.0.2.2`.
+fn run_m8_net_selftest(client: &ControlPageClient, ctrl: &mut ControlClient) {
+    let self_id = client.node_id();
+    let nic_node = ctrl
+        .spawn_node(client, "nic-virtio", SpawnCapFlags::VIRTIO_NET)
+        .expect("M8 spawn nic-virtio");
+    let net_node = ctrl
+        .spawn_node(client, "net-stack", SpawnCapFlags::empty())
+        .expect("M8 spawn net-stack");
+
+    let tx_port = ctrl
+        .create_port(client, schema::NET_PACKET_V1, None)
+        .expect("M8 tx_port");
+    let rx_port = ctrl
+        .create_port(client, schema::NET_PACKET_V1, None)
+        .expect("M8 rx_port");
+    let rpc_req = ctrl
+        .create_port(client, schema::NET_RPC_V1, None)
+        .expect("M8 rpc_req");
+    let rpc_rep = ctrl
+        .create_port(client, schema::NET_RPC_V1, None)
+        .expect("M8 rpc_rep");
+
+    ctrl.bind_port(client, tx_port, net_node, 0, PortDirection::Output)
+        .unwrap();
+    ctrl.bind_port(client, tx_port, nic_node, 0, PortDirection::Input)
+        .unwrap();
+    ctrl.bind_port(client, rx_port, nic_node, 1, PortDirection::Output)
+        .unwrap();
+    ctrl.bind_port(client, rx_port, net_node, 1, PortDirection::Input)
+        .unwrap();
+
+    ctrl.bind_port(client, rpc_req, self_id, 15, PortDirection::Output)
+        .unwrap();
+    ctrl.bind_port(client, rpc_req, net_node, 2, PortDirection::Input)
+        .unwrap();
+    ctrl.bind_port(client, rpc_rep, net_node, 3, PortDirection::Output)
+        .unwrap();
+    ctrl.bind_port(client, rpc_rep, self_id, 16, PortDirection::Input)
+        .unwrap();
+
+    let mut rpc_out = client.open_writer(15).expect("M8 rpc_out slot 15");
+    let mut rpc_in = client.open_reader(16).expect("M8 rpc_in slot 16");
+    let wait_rep = WaitMask::bit(16).unwrap();
+
+    let call_net = |cmd: &str, out: &mut RingWriter, in_r: &mut RingReader| -> StrBuf {
+        let bytes = cmd.as_bytes();
+        let mut off = 0usize;
+        while off < bytes.len() || off == 0 {
+            let end = (off + 48).min(bytes.len());
+            if let Ok(mut slot) = MsgSlot::inline(schema::NET_RPC_V1, out.next_seq(), &bytes[off..end])
+            {
+                if end == bytes.len() {
+                    slot.flags |= MsgFlags::END_OF_STREAM;
+                }
+                loop {
+                    match out.try_push(slot) {
+                        Ok(()) => {
+                            client.mark_notify(15);
+                            let _ = client.flush_notifications();
+                            break;
+                        }
+                        Err(AbiError::BufferFull | AbiError::PortPaused) => {
+                            let _ = client.sync(WaitMask::EMPTY, SyncFlags::empty(), 2_000_000);
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
+            if end == bytes.len() {
+                break;
+            }
+            off = end;
+        }
+        let mut resp = StrBuf::new();
+        for _ in 0..400 {
+            let mut done = false;
+            while let Ok(rslot) = in_r.try_pop() {
+                let take = (rslot.len as usize).min(48);
+                if let Ok(s) = core::str::from_utf8(&rslot.payload[..take]) {
+                    resp.push_str(s);
+                }
+                if rslot.flags.contains(MsgFlags::END_OF_STREAM) {
+                    done = true;
+                    break;
+                }
+            }
+            if done {
+                break;
+            }
+            let _ = client.sync(wait_rep, SyncFlags::WAIT_ANY, 20_000_000);
+        }
+        resp
+    };
+
+    let ip_resp = call_net("ip", &mut rpc_out, &mut rpc_in);
+    let ip_str = core::str::from_utf8(ip_resp.as_bytes()).unwrap_or("");
+    let ping_resp = call_net("ping 10.0.2.2 2", &mut rpc_out, &mut rpc_in);
+    let ping_str = core::str::from_utf8(ping_resp.as_bytes()).unwrap_or("");
+
+    if ip_str.contains("10.0.2.15") && ping_str.contains("2 received") {
+        sys_debug_log("M8_NET_PING_OK");
+    }
+
+    let _ = ctrl.destroy_node(client, net_node);
+    let _ = ctrl.destroy_node(client, nic_node);
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn _start(cp_ptr: *const ControlPage) -> ! {
     let client = unsafe { ControlPageClient::from_raw(cp_ptr) }.expect("valid ControlPage");
@@ -2203,6 +2313,7 @@ pub extern "C" fn _start(cp_ptr: *const ControlPage) -> ! {
         run_m5_storage_selftest(&client, &mut ctrl);
         run_m6_yomi_selftest(&client, &mut ctrl, &mut graph);
         run_m7_fude_selftest(&client, &mut ctrl);
+        run_m8_net_selftest(&client, &mut ctrl);
     } else {
         sys_debug_log("SHISHO_BOOT_GRAPH_READY");
     }

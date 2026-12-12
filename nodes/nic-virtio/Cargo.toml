@@ -1,0 +1,10 @@
+[package]
+name = "nic-virtio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Tsundoku OS Ring 3 VirtIO-Net PCI driver node (IoPortCap + DmaCap + Zero-Copy NET_PACKET_V1)"
+
+[dependencies]
+tsundoku-node.workspace = true

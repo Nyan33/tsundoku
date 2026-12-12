@@ -161,6 +161,7 @@ pub mod schema {
     pub const FS_RPC_V1: SchemaId = SchemaId::from_name("tsundoku.fs.rpc.v1");
     pub const PCI_BUS_V1: SchemaId = SchemaId::from_name("tsundoku.pci.bus.v1");
     pub const NET_PACKET_V1: SchemaId = SchemaId::from_name("tsundoku.net.packet.v1");
+    pub const NET_RPC_V1: SchemaId = SchemaId::from_name("tsundoku.net.rpc.v1");
     pub const FOREIGN_SYSCALL_V1: SchemaId = SchemaId::from_name("tsundoku.compat.syscall.v1");
     pub const CONTROL_V1: SchemaId = SchemaId::from_name("tsundoku.control.v1");
     pub const SHISHO_SHELL_V1: SchemaId = SchemaId::from_name("tsundoku.shisho.shell.v1");
@@ -931,6 +932,67 @@ bitflags! {
         const VIRTIO_BLK = 1 << 3;
         /// Grant a pinned physically contiguous `DmaCap` region (`DEFAULT_DMA_PAGES` x 4 KiB).
         const DMA_BUFFER = 1 << 4;
+        /// Grant discovered VirtIO-Net PCI BAR0 + `DmaCap` (128 KiB pinned contiguous DMA buffer).
+        const VIRTIO_NET = 1 << 5;
+    }
+}
+
+/// 16-byte metadata carried in [`PageTransferDesc::inline_meta`] (or inline slot) for `schema::NET_PACKET_V1`.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct NetPacketMeta {
+    pub frame_len: u32,
+    pub flags: u32,
+    pub mac: [u8; 6],
+    pub _pad: [u8; 2],
+}
+
+impl NetPacketMeta {
+    pub const BYTE_LEN: usize = 16;
+    pub const FLAG_TX: u32 = 1 << 0;
+    pub const FLAG_RX: u32 = 1 << 1;
+    pub const FLAG_MAC_ANNOUNCE: u32 = 1 << 2;
+    pub const FLAG_RECYCLE: u32 = 1 << 3;
+
+    pub fn to_bytes(&self) -> [u8; 16] {
+        let mut out = [0u8; 16];
+        out[0..4].copy_from_slice(&self.frame_len.to_le_bytes());
+        out[4..8].copy_from_slice(&self.flags.to_le_bytes());
+        out[8..14].copy_from_slice(&self.mac);
+        out[14..16].copy_from_slice(&self._pad);
+        out
+    }
+
+    pub fn from_bytes(buf: &[u8]) -> Self {
+        let mut b4 = [0u8; 4];
+        let mut mac = [0u8; 6];
+        let mut pad = [0u8; 2];
+        b4.copy_from_slice(&buf[0..4]);
+        let frame_len = u32::from_le_bytes(b4);
+        b4.copy_from_slice(&buf[4..8]);
+        let flags = u32::from_le_bytes(b4);
+        mac.copy_from_slice(&buf[8..14]);
+        pad.copy_from_slice(&buf[14..16]);
+        Self {
+            frame_len,
+            flags,
+            mac,
+            _pad: pad,
+        }
+    }
+
+    pub fn to_msg_slot(&self, seq: u32) -> Result<MsgSlot, AbiError> {
+        MsgSlot::inline(schema::NET_PACKET_V1, seq, &self.to_bytes())
+    }
+
+    pub fn from_msg_slot(slot: &MsgSlot) -> Option<Self> {
+        if slot.schema_id != schema::NET_PACKET_V1
+            || !slot.flags.contains(MsgFlags::INLINE)
+            || (slot.len as usize) < Self::BYTE_LEN
+        {
+            return None;
+        }
+        Some(Self::from_bytes(&slot.payload[..Self::BYTE_LEN]))
     }
 }
 

@@ -356,6 +356,22 @@ fn test_m2_ring3_graph(graph: BootGraph, primary_fb: Option<BootFramebuffer>) {
         }
         crate::kprintln!("[TEST] PASS: m7_fude_editor");
 
+        let m8_start = apic::ticks();
+        while !ipc::ORACLE_M8_NET_DHCP_OK.load(Ordering::SeqCst)
+            || !ipc::ORACLE_M8_NET_PING_OK.load(Ordering::SeqCst)
+        {
+            if apic::ticks() - m8_start > 1000 {
+                panic!(
+                    "Timed out waiting for M8 VirtIO-Net + smoltcp tests (dhcp={}, ping={})",
+                    ipc::ORACLE_M8_NET_DHCP_OK.load(Ordering::SeqCst),
+                    ipc::ORACLE_M8_NET_PING_OK.load(Ordering::SeqCst),
+                );
+            }
+            sched::yield_now();
+            hal::halt();
+        }
+        crate::kprintln!("[TEST] PASS: m8_net_virtio_dhcp_ping");
+
         let online_cpus = crate::arch::current::smp::online_cpus();
         let ap_ticks = sched::ap_user_ticks();
         let ipi_flushes = crate::mm::tlb::ipi_shootdowns();

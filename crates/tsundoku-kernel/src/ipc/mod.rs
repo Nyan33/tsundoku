@@ -80,6 +80,8 @@ pub static ORACLE_M5_BUNKOFS_256K_OK: AtomicBool = AtomicBool::new(false);
 pub static ORACLE_M6_YOMI_SCRIPT_OK: AtomicBool = AtomicBool::new(false);
 pub static ORACLE_M6_YOMI_PATCHBAY_OK: AtomicBool = AtomicBool::new(false);
 pub static ORACLE_M7_FUDE_OK: AtomicBool = AtomicBool::new(false);
+pub static ORACLE_M8_NET_DHCP_OK: AtomicBool = AtomicBool::new(false);
+pub static ORACLE_M8_NET_PING_OK: AtomicBool = AtomicBool::new(false);
 
 /// Creates a new shared SPSC `PortRing` backed by contiguous zeroed physical frames.
 pub fn create_port(schema_id: SchemaId, irq_gsi: Option<u32>) -> Result<PortId, &'static str> {
@@ -384,6 +386,15 @@ fn execute_shisho_cmd(req_seq: u32, cmd: &ShishoControlCmd) -> ShishoControlRepl
             let mut pci_dev = None;
             if caps.contains(SpawnCapFlags::VIRTIO_BLK) {
                 let Some(dev) = crate::arch::current::pci::find_virtio_blk_writable() else {
+                    return err_reply(req_seq, AbiError::InvalidArg);
+                };
+                if dev.bar0_is_io != 0 && dev.bar0_addr > 0 && dev.bar0_size > 0 {
+                    io_caps.push(IoPortCap::range(dev.bar0_addr as u16, dev.bar0_size as u16));
+                }
+                grant_dma = true;
+                pci_dev = Some(dev);
+            } else if caps.contains(SpawnCapFlags::VIRTIO_NET) {
+                let Some(dev) = crate::arch::current::pci::find_virtio_net() else {
                     return err_reply(req_seq, AbiError::InvalidArg);
                 };
                 if dev.bar0_is_io != 0 && dev.bar0_addr > 0 && dev.bar0_size > 0 {
@@ -811,12 +822,25 @@ fn flush_notifications(
     }
 
     for &(port_id, ring_hhdm, mut t_tail, consumer_node, consumer_slot) in &work[..work_count] {
-        let batch = transfer::process_port_transfers(
+        let batch = match transfer::process_port_transfers(
             sender_node,
             consumer_node,
             ring_hhdm,
             &mut t_tail,
-        )?;
+        ) {
+            Ok(b) => b,
+            Err(e) => {
+                crate::klog!(
+                    "XFER",
+                    "port {} ({} -> {}) transfer error: {:?}",
+                    port_id.0,
+                    sender_node.0,
+                    consumer_node.0,
+                    e
+                );
+                return Err(e);
+            }
+        };
 
         if batch.pages_moved > 0 {
             TOTAL_PAGES_TRANSFERRED.fetch_add(batch.pages_moved as u32, Ordering::Relaxed);
@@ -921,6 +945,12 @@ pub fn observe_user_debug_log(node_name: &str, msg: &str) {
     }
     if node_name == "fude" && msg.contains("M7_FUDE_EXITED_OK") {
         ORACLE_M7_FUDE_OK.store(true, Ordering::SeqCst);
+    }
+    if node_name == "net-stack" && msg.contains("M8_NET_DHCP_OK") {
+        ORACLE_M8_NET_DHCP_OK.store(true, Ordering::SeqCst);
+    }
+    if node_name == "shisho" && msg.contains("M8_NET_PING_OK") {
+        ORACLE_M8_NET_PING_OK.store(true, Ordering::SeqCst);
     }
 }
 

@@ -20,13 +20,14 @@ use alloc::vec::Vec;
 
 /// Built-in commands used for `help` and `Tab` completion.
 pub const BUILTIN_COMMANDS: &[&str] = &[
-    "alias", "cat", "cd", "clear", "cp", "date", "df", "dmesg", "du", "echo", "env", "export",
-    "false", "fastfetch", "fetch", "find", "free", "fude", "graph", "grep", "head", "help",
-    "history", "id", "kill", "logout", "ls", "lsblk", "lspci", "mkdir", "monitor", "mv", "nano",
-    "neofetch", "nodes", "passwd", "pause", "poweroff", "profile", "ps", "pwd", "qos", "rand",
-    "reboot", "restore", "resume", "rm", "run", "source", "stat", "su", "swap", "sync", "sysinfo",
-    "tap", "test", "top", "touch", "trash", "tree", "true", "uname", "unset", "unwire", "uptime",
-    "useradd", "userdel", "users", "wc", "whoami", "wire",
+    "alias", "cat", "cd", "clear", "cp", "curl", "date", "df", "dmesg", "dns", "du", "echo", "env",
+    "export", "false", "fastfetch", "fetch", "find", "free", "fude", "graph", "grep", "head",
+    "help", "history", "id", "ifconfig", "ip", "kill", "logout", "ls", "lsblk", "lspci", "mkdir",
+    "monitor", "mv", "nano", "neofetch", "nodes", "nslookup", "passwd", "pause", "ping",
+    "poweroff", "profile", "ps", "pwd", "qos", "rand", "reboot", "restore", "resume", "rm", "run",
+    "source", "stat", "su", "swap", "sync", "sysinfo", "tap", "test", "top", "touch", "trash",
+    "tree", "true", "uname", "unset", "unwire", "uptime", "useradd", "userdel", "users", "wc",
+    "wget", "whoami", "wire",
 ];
 
 /// Host environment abstraction implemented by Ring 3 `nodes/yomi` (over `BunkoFS` + `Shisho`
@@ -45,6 +46,9 @@ pub trait YomiHost {
         Err(-6)
     }
     fn shisho_command(&mut self, cmd: &str) -> Result<String, i32>;
+    fn net_command(&mut self, _cmd: &str) -> Result<String, i32> {
+        Err(-6)
+    }
     fn open_editor(&mut self, _path: &str) -> Result<(), i32> {
         Err(-6)
     }
@@ -911,6 +915,7 @@ impl YomiShell {
                     "\x1b[1;36mYomi\x1b[0m (Tsundoku OS Graph Shell + Multi-User)\n\
                      Files (BunkoFS): ls [-l], tree, find, du, cd [~], pwd, cat, fude/nano, echo, touch, mkdir, cp, mv, rm [-f|-r], trash [empty], restore, stat, grep, sync\n\
                      Users & Auth:    whoami, id, users, useradd <name> <pass> [admin|standard], userdel <name>, passwd [user] <pass>, su <name> [pass], logout\n\
+                     Networking (M8): ip (ifconfig), ping <host> [n], dns <domain>, curl <http://...>\n\
                      System & HW:     fastfetch (sysinfo/neofetch), top (monitor), free, df, lsblk, lspci, date, dmesg, rand, uname, uptime\n\
                      Processes:       nodes, graph, qos <node> <rt|ui|def|bg>, pause/resume <node>, kill <node>, wire, tap, swap, poweroff\n\
                      Syntax:          FOO=bar, $FOO, $(cmd), '...', \"...\", |, >, >>, <, if/for/while\n",
@@ -1497,6 +1502,16 @@ impl YomiShell {
                 }
                 Err(e) => (1, format!("lsblk: error ({e})\n")),
             },
+            "ip" | "ifconfig" | "ping" | "dns" | "nslookup" | "curl" | "wget" => {
+                let full_cmd = argv.join(" ");
+                match host.net_command(&full_cmd) {
+                    Ok(resp) => (0, resp),
+                    Err(e) => (
+                        1,
+                        format!("net: {cmd} unavailable (net-stack port not wired, err={e})\n"),
+                    ),
+                }
+            }
             "sysinfo" | "fastfetch" | "neofetch" | "fetch" => (0, self.render_fastfetch(host)),
             "wire" | "unwire" | "tap" | "swap" | "profile" | "poweroff" | "reboot" | "qos"
             | "pause" | "resume" | "kill" => {

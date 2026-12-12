@@ -25,6 +25,19 @@ subgraph = "storage"
 restart = "always"
 
 [[node]]
+name = "nic-virtio"
+binary = "nic-virtio"
+subgraph = "network"
+restart = "always"
+caps = ["virtio_net"]
+
+[[node]]
+name = "net-stack"
+binary = "net-stack"
+subgraph = "network"
+restart = "always"
+
+[[node]]
 name = "yomi"
 binary = "yomi"
 subgraph = "shell"
@@ -71,3 +84,23 @@ schema = "tsundoku.fs.rpc.v1"
 from = "bunko-fs:3"
 to = "yomi:3"
 schema = "tsundoku.fs.rpc.v1"
+
+[[wire]]
+from = "net-stack:0"
+to = "nic-virtio:0"
+schema = "tsundoku.net.packet.v1"
+
+[[wire]]
+from = "nic-virtio:1"
+to = "net-stack:1"
+schema = "tsundoku.net.packet.v1"
+
+[[wire]]
+from = "yomi:6"
+to = "net-stack:2"
+schema = "tsundoku.net.rpc.v1"
+
+[[wire]]
+from = "net-stack:3"
+to = "yomi:7"
+schema = "tsundoku.net.rpc.v1"

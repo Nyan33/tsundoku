@@ -28,7 +28,7 @@ use tsundoku_abi::{MsgSlot, NodeId, PAGE_SIZE, PortDirection, SYS_SYNC_NR, schem
 
 use crate::arch::current::ioport::IoPortCap;
 
-const MAX_BOOT_MODULES: usize = 16;
+const MAX_BOOT_MODULES: usize = 32;
 
 #[derive(Copy, Clone)]
 pub struct BootFramebuffer {

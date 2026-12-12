@@ -43,6 +43,8 @@ struct RingYomiHost {
     fs_in: RingReader,
     shisho_out: Option<RingWriter>,
     shisho_in: Option<RingReader>,
+    net_out: Option<RingWriter>,
+    net_in: Option<RingReader>,
     io_span: Option<OwnedPageSpan>,
     next_req_id: u32,
 }
@@ -367,6 +369,53 @@ impl YomiHost for RingYomiHost {
         Ok(String::from_utf8_lossy(&response).into_owned())
     }
 
+    fn net_command(&mut self, cmd: &str) -> Result<String, i32> {
+        if self.net_out.is_none() {
+            self.net_out = self.client.open_writer(6);
+        }
+        if self.net_in.is_none() {
+            self.net_in = self.client.open_reader(7);
+        }
+        let (Some(out), Some(in_r)) = (self.net_out.as_mut(), self.net_in.as_mut()) else {
+            return Err(-6);
+        };
+
+        let bytes = cmd.as_bytes();
+        let mut off = 0usize;
+        while off < bytes.len() || off == 0 {
+            let end = (off + 48).min(bytes.len());
+            let mut slot = MsgSlot::inline(schema::NET_RPC_V1, out.next_seq(), &bytes[off..end])
+                .map_err(|_| -1)?;
+            if end == bytes.len() {
+                slot.flags |= MsgFlags::END_OF_STREAM;
+            }
+            Self::push_blocking(&self.client, out, 6, slot);
+            off = end;
+            if bytes.is_empty() {
+                break;
+            }
+        }
+
+        let wait = WaitMask::bit(7).unwrap();
+        let mut response = Vec::new();
+        loop {
+            match in_r.try_pop() {
+                Ok(rslot) => {
+                    let take = (rslot.len as usize).min(48);
+                    response.extend_from_slice(&rslot.payload[..take]);
+                    if rslot.flags.contains(MsgFlags::END_OF_STREAM) {
+                        break;
+                    }
+                }
+                Err(AbiError::WouldBlock) => {
+                    let _ = self.client.sync(wait, SyncFlags::WAIT_ANY, 20_000_000);
+                }
+                Err(_) => return Err(-6),
+            }
+        }
+        Ok(String::from_utf8_lossy(&response).into_owned())
+    }
+
     fn open_editor(&mut self, path: &str) -> Result<(), i32> {
         if self.key_in.is_none() {
             return Err(-6);
@@ -482,6 +531,8 @@ pub extern "C" fn _start(cp_ptr: *const ControlPage) -> ! {
     let text_out = client.open_writer(1);
     let shisho_out = client.open_writer(4);
     let shisho_in = client.open_reader(5);
+    let net_out = client.open_writer(6);
+    let net_in = client.open_reader(7);
 
     let mut pool = OwnedPagePool::from_control_page(&client).expect("yomi owned page arena");
     let io_span = pool.take_span(8).expect("8-page (32 KiB) BunkoFS transfer buffer");
@@ -494,6 +545,8 @@ pub extern "C" fn _start(cp_ptr: *const ControlPage) -> ! {
         fs_in,
         shisho_out,
         shisho_in,
+        net_out,
+        net_in,
         io_span: Some(io_span),
         next_req_id: 1,
     };

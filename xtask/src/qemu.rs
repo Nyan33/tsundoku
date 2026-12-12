@@ -185,6 +185,10 @@ fn run_qemu_with_cpu(
         .arg("stdio")
         .arg("-device")
         .arg("isa-debug-exit,iobase=0xf4,iosize=0x04")
+        .arg("-netdev")
+        .arg("user,id=net0")
+        .arg("-device")
+        .arg("virtio-net-pci,netdev=net0,disable-modern=on")
         .arg("-no-reboot");
 
     if let Some(img) = bunko_img {

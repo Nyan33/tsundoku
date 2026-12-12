@@ -66,6 +66,8 @@ struct Task {
     is_user: bool,
     pinned_cpu: Option<usize>,
     state: TaskState,
+    post_switch_state: TaskState,
+    wake_pending: bool,
     qos: NodeQos,
     cpu_ticks: u64,
     syscall_count: u64,
@@ -130,6 +132,8 @@ pub fn init() {
             is_user: false,
             pinned_cpu: Some(0),
             state: TaskState::Running,
+            post_switch_state: TaskState::Ready,
+            wake_pending: false,
             qos: NodeQos::Default,
             cpu_ticks: 0,
             syscall_count: 0,
@@ -163,6 +167,8 @@ pub fn init_ap_idle(cpu_idx: usize) {
             is_user: false,
             pinned_cpu: Some(cpu),
             state: TaskState::Running,
+            post_switch_state: TaskState::Ready,
+            wake_pending: false,
             qos: NodeQos::Background,
             cpu_ticks: 0,
             syscall_count: 0,
@@ -322,6 +328,8 @@ pub fn spawn_user_node_ext(
             is_user: true,
             pinned_cpu: None,
             state: TaskState::Ready,
+            post_switch_state: TaskState::Ready,
+            wake_pending: false,
             qos: default_qos_for_name(name),
             cpu_ticks: 0,
             syscall_count: 0,
@@ -588,9 +596,15 @@ pub fn set_node_paused(node_id: NodeId, paused: bool) -> Result<(), AbiError> {
             .find(|t| t.node_id == node_id && t.state != TaskState::Dead)
             .ok_or(AbiError::InvalidArg)?;
         if paused {
-            task.state = TaskState::Paused;
+            if task.state == TaskState::SwitchingOut {
+                task.post_switch_state = TaskState::Paused;
+            } else {
+                task.state = TaskState::Paused;
+            }
         } else if task.state == TaskState::Paused {
             task.state = TaskState::Ready;
+        } else if task.state == TaskState::SwitchingOut && task.post_switch_state == TaskState::Paused {
+            task.post_switch_state = TaskState::Ready;
         }
         Ok(())
     })
@@ -636,11 +650,15 @@ fn default_qos_for_name(name: &str) -> NodeQos {
 pub fn wake_node(node_id: NodeId) {
     let woke = hal::without_interrupts(|| {
         let mut sched = SCHED.lock();
-        if let Some(task) = sched.tasks.iter_mut().find(|t| t.node_id == node_id)
-            && matches!(task.state, TaskState::Blocked { .. })
-        {
-            task.state = TaskState::Ready;
-            return true;
+        if let Some(task) = sched.tasks.iter_mut().find(|t| t.node_id == node_id) {
+            if matches!(task.state, TaskState::Blocked { .. }) {
+                task.state = TaskState::Ready;
+                return true;
+            }
+            if task.state == TaskState::SwitchingOut {
+                task.wake_pending = true;
+                return true;
+            }
         }
         false
     });
@@ -649,28 +667,20 @@ pub fn wake_node(node_id: NodeId) {
     }
 }
 
-/// Blocks the current Ring 3 node until woken or `deadline_tick`, then yields CPU.
+/// Atomically transitions the current Ring 3 node into `Blocked` via `SwitchingOut` and yields CPU.
 pub fn block_current(wait_mask: u64, wait_all: bool, deadline_tick: Option<u64>) {
     hal::without_interrupts(|| {
-        let cpu = smp::current_cpu_idx();
-        {
-            let mut sched = SCHED.lock();
-            let idx = sched.current_idx[cpu];
-            if let Some(task) = sched.tasks.get_mut(idx) {
-                task.state = TaskState::Blocked {
-                    wait_mask,
-                    wait_all,
-                    deadline_tick,
-                };
-            }
-        }
-        schedule_locked_irqs_off();
+        schedule_with_outgoing_state(Some(TaskState::Blocked {
+            wait_mask,
+            wait_all,
+            deadline_tick,
+        }));
     });
 }
 
 /// Voluntarily yields the CPU to the next runnable task.
 pub fn yield_now() {
-    hal::without_interrupts(schedule_locked_irqs_off);
+    hal::without_interrupts(|| schedule_with_outgoing_state(None));
 }
 
 /// Invoked on remote CPUs by `RESCHED_IPI_VECTOR` to immediately pick woken tasks or vacate killed tasks.
@@ -712,6 +722,15 @@ pub fn on_timer_tick(now_ticks: u64) {
                 {
                     task.state = TaskState::Ready;
                     woke_any = true;
+                } else if task.state == TaskState::SwitchingOut
+                    && let TaskState::Blocked {
+                        deadline_tick: Some(deadline),
+                        ..
+                    } = task.post_switch_state
+                    && now_ticks >= deadline
+                {
+                    task.wake_pending = true;
+                    woke_any = true;
                 }
             }
         }
@@ -744,7 +763,7 @@ pub fn on_timer_tick(now_ticks: u64) {
     }
 }
 
-/// Completes the outgoing task's transition from `SwitchingOut` -> `Ready` after `switch_context`
+/// Completes the outgoing task's transition out of `SwitchingOut` after `switch_context`
 /// has safely saved its registers and switched to the incoming task's kernel stack.
 fn finish_task_switch() {
     let cpu = smp::current_cpu_idx();
@@ -754,7 +773,12 @@ fn finish_task_switch() {
     {
         prev.active_cpus_mask &= !(1u64 << cpu);
         if prev.state == TaskState::SwitchingOut {
-            prev.state = TaskState::Ready;
+            prev.state = if prev.wake_pending && matches!(prev.post_switch_state, TaskState::Blocked { .. }) {
+                TaskState::Ready
+            } else {
+                prev.post_switch_state
+            };
+            prev.wake_pending = false;
         }
     }
 }
@@ -827,6 +851,10 @@ pub fn kill_current_user_task() -> ! {
 }
 
 fn schedule_locked_irqs_off() {
+    schedule_with_outgoing_state(None);
+}
+
+fn schedule_with_outgoing_state(requested_outgoing: Option<TaskState>) {
     if !SCHED_ACTIVE.load(Ordering::Acquire) {
         return;
     }
@@ -838,16 +866,33 @@ fn schedule_locked_irqs_off() {
             return;
         }
         let cur = sched.current_idx[cpu];
+        let desired_outgoing = match requested_outgoing {
+            Some(st) => {
+                // Temporarily reflect blocking intent for `pick_next_task` while holding `SCHED`.
+                sched.tasks[cur].state = st;
+                st
+            }
+            None => {
+                if sched.tasks[cur].state == TaskState::Running {
+                    TaskState::Ready
+                } else {
+                    sched.tasks[cur].state
+                }
+            }
+        };
         let Some(next) = pick_next_task(&sched, cur, cpu) else {
             return;
         };
         if next == cur {
+            if requested_outgoing.is_some() {
+                sched.tasks[cur].state = TaskState::Running;
+            }
             return;
         }
 
-        if sched.tasks[cur].state == TaskState::Running {
-            sched.tasks[cur].state = TaskState::SwitchingOut;
-        }
+        sched.tasks[cur].state = TaskState::SwitchingOut;
+        sched.tasks[cur].post_switch_state = desired_outgoing;
+        sched.tasks[cur].wake_pending = false;
         sched.pending_release[cpu] = Some(cur);
         sched.tasks[next].state = TaskState::Running;
         sched.tasks[next].active_cpus_mask |= 1u64 << cpu;

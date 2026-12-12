@@ -10,8 +10,8 @@ pub use tsundoku_abi::{
     AbiError, BannerFrameMeta, BlkIoOp, BlkIoPageMeta, BlkIoReply, BlkIoRequest, ConsoleTextChunk,
     ControlOp, ControlPage, DmaRegionMeta, FrameCapId, FramebufferMeta, FsDeltaEvent, FsDeltaKind,
     FsRpcOp, FsRpcPageMeta, FsRpcReply, FsRpcRequest, IrqEventPayload, KeyEventPayload,
-    KeyModifiers, MAX_BOUND_PORTS, MsgFlags, MsgSlot, NodeId, NodeQos, PAGE_SIZE, PagePerms,
-    PageTransferDesc, PciDeviceMeta, PortDirection, PortId, PortState, RING_SLOTS_OFFSET,
+    KeyModifiers, MAX_BOUND_PORTS, MsgFlags, MsgSlot, NetPacketMeta, NodeId, NodeQos, PAGE_SIZE,
+    PagePerms, PageTransferDesc, PciDeviceMeta, PortDirection, PortId, PortState, RING_SLOTS_OFFSET,
     RingHeader, SYS_DEBUG_LOG_NR, SYS_SYNC_NR, SchemaId, ShishoControlCmd, ShishoControlReply,
     SpawnCapFlags, SyncFlags, WaitMask, schema,
 };
@@ -163,6 +163,16 @@ impl RingReader {
         // SAFETY: `idx < capacity` because `capacity` is power-of-two and `capacity_mask == capacity - 1`.
         // Producer published slot contents with Release before incrementing `tail` (observed with Acquire).
         let slot = unsafe { ptr::read_volatile(self.slots.add(idx)) };
+        // On multi-core SMP, the consumer on another CPU may observe `producer.tail` before the
+        // sender's `sys_sync` finishes MMU-moving a `PAGE_TRANSFER` slot and publishing `dst_hint_vaddr`.
+        if slot.flags.contains(MsgFlags::PAGE_TRANSFER)
+            && slot
+                .as_page_transfer()
+                .is_some_and(|d| d.dst_hint_vaddr == 0)
+        {
+            return Err(AbiError::WouldBlock);
+        }
+        core::sync::atomic::fence(Ordering::Acquire);
         header
             .consumer
             .head

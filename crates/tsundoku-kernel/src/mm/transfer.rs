@@ -7,6 +7,7 @@
 use core::ptr;
 use core::sync::atomic::Ordering;
 
+use spin::Mutex;
 use tsundoku_abi::{
     AbiError, MAX_TRANSFER_BATCH, MsgFlags, MsgSlot, NodeId, PAGE_SIZE, PagePerms,
     PageTransferDesc, RING_SLOTS_OFFSET, RingHeader,
@@ -20,6 +21,9 @@ use crate::sched;
 
 const USER_ADDR_LIMIT: u64 = 0x0000_8000_0000_0000;
 const MAX_PAGES_PER_DESC: usize = 64;
+
+/// Serializes cross-address-space page-table mutations across SMP cores.
+static TRANSFER_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Copy, Clone, Debug, Default)]
 pub struct TransferBatchStats {
@@ -35,6 +39,7 @@ pub fn process_port_transfers(
     ring_hhdm_base: u64,
     transfer_tail: &mut u32,
 ) -> Result<TransferBatchStats, AbiError> {
+    let _guard = TRANSFER_LOCK.lock();
     let sender_space = sched::node_address_space(sender).ok_or(AbiError::InvalidArg)?;
     let receiver_space = sched::node_address_space(receiver).ok_or(AbiError::InvalidArg)?;
 
@@ -70,11 +75,12 @@ pub fn process_port_transfers(
                 &mut tlb_batch,
             )?;
 
-            // Publish actual receiver virtual address into the descriptor before waking consumer.
+            // Publish actual receiver virtual address with Release barrier so a concurrent SMP
+            // consumer only observes `dst_hint_vaddr != 0` after all receiver PTEs are committed.
             let mut updated = desc;
             updated.dst_hint_vaddr = assigned_dst;
             slot.payload = updated.to_bytes();
-            // SAFETY: Receiver has not been woken for this slot yet.
+            core::sync::atomic::fence(Ordering::Release);
             unsafe {
                 ptr::write_volatile(slot_ptr, slot);
             }
