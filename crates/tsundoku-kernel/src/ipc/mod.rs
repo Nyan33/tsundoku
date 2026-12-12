@@ -502,6 +502,48 @@ fn execute_shisho_cmd(req_seq: u32, cmd: &ShishoControlCmd) -> ShishoControlRepl
                 let (unix_secs, sub_ms) = crate::arch::current::rtc::now_unix();
                 ok_reply(req_seq, unix_secs, sub_ms)
             }
+            5 => {
+                let info = crate::arch::current::cpuid::probe();
+                let (w0, w1) = crate::arch::current::cpuid::pack_16(&info.brand[0..16]);
+                ok_reply(req_seq, w0, w1)
+            }
+            6 => {
+                let info = crate::arch::current::cpuid::probe();
+                let (w0, w1) = crate::arch::current::cpuid::pack_16(&info.brand[16..32]);
+                ok_reply(req_seq, w0, w1)
+            }
+            7 => {
+                let info = crate::arch::current::cpuid::probe();
+                let (w0, w1) = crate::arch::current::cpuid::pack_16(&info.brand[32..48]);
+                ok_reply(req_seq, w0, w1)
+            }
+            8 => {
+                let info = crate::arch::current::cpuid::probe();
+                let mut v = [0u8; 16];
+                v[0..12].copy_from_slice(&info.vendor);
+                v[12..16].copy_from_slice(&info.features.to_le_bytes());
+                let (w0, w1) = crate::arch::current::cpuid::pack_16(&v);
+                ok_reply(req_seq, w0, w1)
+            }
+            9 => {
+                let info = crate::arch::current::cpuid::probe();
+                let mut v = [0u8; 16];
+                v[0..12].copy_from_slice(&info.hypervisor);
+                let meta = u32::from(info.logical_cpus)
+                    | (u32::from(info.family) << 16)
+                    | (u32::from(info.model) << 24);
+                v[12..16].copy_from_slice(&meta.to_le_bytes());
+                let (w0, w1) = crate::arch::current::cpuid::pack_16(&v);
+                ok_reply(req_seq, w0, w1)
+            }
+            10 => {
+                let (reclaimable, kernel_f) = pmm::stats()
+                    .map_or((0u64, 0u64), |s| {
+                        (s.reclaimable_frames as u64, s.kernel_frames as u64)
+                    });
+                let is_release = if cfg!(debug_assertions) { 0u64 } else { 1u64 };
+                ok_reply(req_seq, reclaimable | (is_release << 63), kernel_f)
+            }
             _ => err_reply(req_seq, AbiError::InvalidArg),
         },
         ControlOp::ReadKernelLog => {

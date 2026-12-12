@@ -1,6 +1,7 @@
 //! x86_64 architecture support (COM1 serial, GDT/TSS+IOPB, IDT, APIC/IOAPIC, SYSCALL, debug exit).
 
 pub mod apic;
+pub mod cpuid;
 pub mod debug_exit;
 pub mod gdt;
 pub mod idt;

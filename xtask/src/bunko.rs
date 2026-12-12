@@ -103,6 +103,10 @@ pub fn build_bunko_image(root: &Path, output: &Path, size_mb: u64) -> Result<Pat
         "/home/user/Documents",
         "/home/user/Scripts",
         "/home/user/Trash",
+        "/home/guest",
+        "/home/guest/Documents",
+        "/home/guest/Scripts",
+        "/home/guest/Trash",
         "/secret",
     ] {
         fs.mkdir(SubtreeCap::ROOT_RW, dir, 2)
@@ -147,6 +151,14 @@ pub fn build_bunko_image(root: &Path, output: &Path, size_mb: u64) -> Result<Pat
         b"# Yomi M6 automated verification script\nmkdir demo\nNAME=tsundoku\necho \"hello $NAME\" > demo/hello.txt\necho \"second line\" >> demo/hello.txt\ncat demo/hello.txt | grep tsundoku\n",
         13,
     )?;
+    write_file_into(
+        &mut fs,
+        "/home/guest/readme.txt",
+        b"Welcome, guest! You have a standard (non-admin) capability profile.\nTry 'fastfetch', 'top', 'tree', 'whoami', 'id', or 'su user tsundoku' for admin access.\n",
+        14,
+    )?;
+    let users_db = tsundoku_yomi::UserDb::default_seed().serialize();
+    write_file_into(&mut fs, "/home/.users.db", users_db.as_bytes(), 14)?;
     write_file_into(
         &mut fs,
         "/secret/vault.txt",

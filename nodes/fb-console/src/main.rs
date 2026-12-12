@@ -81,6 +81,10 @@ struct FbConsole {
     csi_count: usize,
     csi_cur: u16,
     csi_has_digit: bool,
+    csi_private: bool,
+    cursor_enabled: bool,
+    cursor_drawn: bool,
+    cursor_saved: [u32; (CELL_W * 3) as usize],
     line_buf: [u8; 64],
     line_len: usize,
 }
@@ -110,6 +114,10 @@ impl FbConsole {
             csi_count: 0,
             csi_cur: 0,
             csi_has_digit: false,
+            csi_private: false,
+            cursor_enabled: true,
+            cursor_drawn: false,
+            cursor_saved: [BG_COLOR; (CELL_W * 3) as usize],
             line_buf: [0u8; 64],
             line_len: 0,
         };
@@ -226,14 +234,48 @@ impl FbConsole {
         }
     }
 
-    fn draw_cursor(&self, visible: bool) {
-        let color = if visible { CURSOR_COLOR } else { BG_COLOR };
+    #[inline]
+    fn get_pixel(&self, x: u32, y: u32) -> u32 {
+        let Some(fb) = self.fb else {
+            return BG_COLOR;
+        };
+        if x >= fb.width || y >= fb.height || fb.bpp != 32 {
+            return BG_COLOR;
+        }
+        let byte_off = (y as usize) * (fb.pitch as usize) + (x as usize) * 4;
+        if byte_off + 4 > fb.size as usize {
+            return BG_COLOR;
+        }
+        let ptr = (fb.vaddr as usize + byte_off) as *const u32;
+        // SAFETY: Bounds checked against `fb.size` inside our Ring 3 mapped `MmioCap`.
+        unsafe { ptr.read_volatile() }
+    }
+
+    fn draw_cursor(&mut self, visible: bool) {
+        if visible == self.cursor_drawn {
+            return;
+        }
         let px_x = MARGIN_X + self.col * CELL_W;
         let px_y = MARGIN_Y + self.row * CELL_H + (CELL_H - 3);
-        for dy in 0..3u32 {
-            for dx in 0..CELL_W {
-                self.put_pixel(px_x + dx, px_y + dy, color);
+        if visible {
+            let mut idx = 0usize;
+            for dy in 0..3u32 {
+                for dx in 0..CELL_W {
+                    self.cursor_saved[idx] = self.get_pixel(px_x + dx, px_y + dy);
+                    self.put_pixel(px_x + dx, px_y + dy, CURSOR_COLOR);
+                    idx += 1;
+                }
             }
+            self.cursor_drawn = true;
+        } else {
+            let mut idx = 0usize;
+            for dy in 0..3u32 {
+                for dx in 0..CELL_W {
+                    self.put_pixel(px_x + dx, px_y + dy, self.cursor_saved[idx]);
+                    idx += 1;
+                }
+            }
+            self.cursor_drawn = false;
         }
     }
 
@@ -395,6 +437,12 @@ impl FbConsole {
                 2 => self.erase_entire_line(),
                 _ => {}
             },
+            b'h' if self.csi_private && p0 == 25 => {
+                self.cursor_enabled = true;
+            }
+            b'l' if self.csi_private && p0 == 25 => {
+                self.cursor_enabled = false;
+            }
             _ => {}
         }
     }
@@ -409,6 +457,7 @@ impl FbConsole {
                         self.csi_count = 0;
                         self.csi_cur = 0;
                         self.csi_has_digit = false;
+                        self.csi_private = false;
                     } else {
                         self.ansi_state = AnsiState::Normal;
                     }
@@ -429,7 +478,7 @@ impl FbConsole {
                         self.csi_cur = 0;
                         self.csi_has_digit = false;
                     }
-                    b'?' => {}
+                    b'?' => self.csi_private = true,
                     0x40..=0x7E => {
                         self.dispatch_csi(b);
                         self.ansi_state = AnsiState::Normal;
@@ -493,7 +542,9 @@ pub extern "C" fn _start(cp_ptr: *const ControlPage) -> ! {
         .union(WaitMask::bit(1).unwrap())
         .union(WaitMask::bit(3).unwrap());
 
+    const CURSOR_BLINK_NS: u64 = 500_000_000;
     let node_loop = NodeLoop::new(64);
+    let mut blink_on = true;
 
     loop {
         if text_in.available() > 0 {
@@ -506,7 +557,8 @@ pub extern "C" fn _start(cp_ptr: *const ControlPage) -> ! {
                     console.write_bytes_raw(chunk.as_bytes());
                 }
             }
-            console.draw_cursor(true);
+            blink_on = true;
+            console.draw_cursor(console.cursor_enabled);
         }
 
         // Zero-Copy 64 KiB banner receive + blit + ping-pong ownership return to `router-demo`.
@@ -583,11 +635,19 @@ pub extern "C" fn _start(cp_ptr: *const ControlPage) -> ! {
             }
         }
 
-        let _ = node_loop.wait_or_poll(&client, wait_mask, u64::MAX, || {
+        let wait_res = node_loop.wait_or_poll(&client, wait_mask, CURSOR_BLINK_NS, || {
             text_in.available() > 0
                 || banner_in.as_ref().is_some_and(|r| r.available() > 0)
                 || uam_in.as_ref().is_some_and(|r| r.available() > 0)
         });
+        if wait_res == Err(tsundoku_node::AbiError::TimedOut) && text_in.available() == 0 {
+            if console.cursor_enabled {
+                blink_on = !blink_on;
+                console.draw_cursor(blink_on);
+            } else {
+                console.draw_cursor(false);
+            }
+        }
     }
 }
 

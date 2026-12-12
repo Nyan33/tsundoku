@@ -10,6 +10,9 @@
 
 extern crate alloc;
 
+pub mod auth;
+pub use auth::{UserDb, UserRecord, UserRole};
+
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -18,11 +21,12 @@ use alloc::vec::Vec;
 /// Built-in commands used for `help` and `Tab` completion.
 pub const BUILTIN_COMMANDS: &[&str] = &[
     "alias", "cat", "cd", "clear", "cp", "date", "df", "dmesg", "du", "echo", "env", "export",
-    "false", "fetch", "find", "free", "fude", "graph", "grep", "head", "help", "history", "kill",
-    "ls", "lsblk", "lspci", "mkdir", "monitor", "mv", "nano", "neofetch", "nodes", "pause",
-    "poweroff", "profile", "ps", "pwd", "qos", "rand", "reboot", "restore", "resume", "rm", "run",
-    "source", "stat", "swap", "sync", "sysinfo", "tap", "test", "top", "touch", "trash", "tree",
-    "true", "uname", "unset", "unwire", "uptime", "wc", "wire",
+    "false", "fastfetch", "fetch", "find", "free", "fude", "graph", "grep", "head", "help",
+    "history", "id", "kill", "logout", "ls", "lsblk", "lspci", "mkdir", "monitor", "mv", "nano",
+    "neofetch", "nodes", "passwd", "pause", "poweroff", "profile", "ps", "pwd", "qos", "rand",
+    "reboot", "restore", "resume", "rm", "run", "source", "stat", "su", "swap", "sync", "sysinfo",
+    "tap", "test", "top", "touch", "trash", "tree", "true", "uname", "unset", "unwire", "uptime",
+    "useradd", "userdel", "users", "wc", "whoami", "wire",
 ];
 
 /// Host environment abstraction implemented by Ring 3 `nodes/yomi` (over `BunkoFS` + `Shisho`
@@ -246,6 +250,13 @@ fn longest_common_prefix<'a>(items: &[&'a String]) -> &'a str {
 /// Core Yomi shell state and evaluator.
 pub struct YomiShell {
     pub cwd: String,
+    pub home_dir: String,
+    pub current_user: String,
+    pub current_uid: u32,
+    pub current_role: UserRole,
+    pub user_db_path: String,
+    pub users: UserDb,
+    pub logout_requested: bool,
     pub vars: BTreeMap<String, String>,
     pub aliases: BTreeMap<String, String>,
     pub history: Vec<String>,
@@ -272,6 +283,13 @@ impl YomiShell {
 
         Self {
             cwd: "/".into(),
+            home_dir: "/".into(),
+            current_user: "user".into(),
+            current_uid: 1000,
+            current_role: UserRole::Admin,
+            user_db_path: "/.users.db".into(),
+            users: UserDb::default_seed(),
+            logout_requested: false,
             vars,
             aliases,
             history: Vec::new(),
@@ -279,11 +297,96 @@ impl YomiShell {
         }
     }
 
-    /// Formats the colorful ANSI prompt (`yomi:/path$ `).
+    /// Returns the active user's Trash directory (`"/Trash"` if mounted at `/`, else `"$HOME/Trash"`).
+    pub fn trash_dir(&self) -> String {
+        if self.home_dir == "/" {
+            "/Trash".into()
+        } else {
+            format!("{}/Trash", self.home_dir)
+        }
+    }
+
+    /// Loads user accounts from `/.users.db` on `BunkoFS` (or seeds default `user` + `guest`).
+    pub fn load_users(&mut self, host: &mut dyn YomiHost) {
+        if let Ok(bytes) = host.fs_read_file(&self.user_db_path) {
+            let text = String::from_utf8_lossy(&bytes);
+            self.users = UserDb::parse(&text);
+        } else {
+            self.users = UserDb::default_seed();
+            let _ = self.save_users(host);
+        }
+    }
+
+    /// Persists the user database to `BunkoFS`.
+    pub fn save_users(&self, host: &mut dyn YomiHost) -> Result<(), i32> {
+        let data = self.users.serialize();
+        host.fs_write_file(&self.user_db_path, data.as_bytes(), false)?;
+        let _ = host.fs_sync();
+        Ok(())
+    }
+
+    /// Authenticates and switches the active session to `username`.
+    pub fn login_as(
+        &mut self,
+        host: &mut dyn YomiHost,
+        username: &str,
+        password: &str,
+    ) -> Result<(), String> {
+        let rec = self
+            .users
+            .authenticate(username, password)
+            .ok_or_else(|| "Login incorrect.".to_string())?
+            .clone();
+        self.activate_user(host, &rec);
+        Ok(())
+    }
+
+    fn activate_user(&mut self, host: &mut dyn YomiHost, rec: &UserRecord) {
+        self.current_user = rec.name.clone();
+        self.current_uid = rec.uid;
+        self.current_role = rec.role;
+        self.logout_requested = false;
+        let home = if host.fs_stat(&rec.home).is_ok() {
+            rec.home.clone()
+        } else {
+            let _ = host.fs_mkdir(&rec.home);
+            if host.fs_stat(&rec.home).is_ok() {
+                rec.home.clone()
+            } else {
+                "/".into()
+            }
+        };
+        let _ = host.fs_mkdir(&format!("{}/Documents", home.trim_end_matches('/')));
+        let _ = host.fs_mkdir(&format!("{}/Scripts", home.trim_end_matches('/')));
+        let _ = host.fs_mkdir(&format!("{}/Trash", home.trim_end_matches('/')));
+        self.home_dir = home.clone();
+        self.cwd = home.clone();
+        self.vars.insert("USER".into(), rec.name.clone());
+        self.vars.insert("HOME".into(), home);
+        self.vars
+            .insert("ROLE".into(), rec.role.as_str().to_string());
+    }
+
+    /// Formats the colorful ANSI prompt (`user@tsundoku:~$ `).
     pub fn prompt(&self) -> String {
+        let display_cwd = if self.home_dir != "/" && self.cwd == self.home_dir {
+            "~".to_string()
+        } else if self.home_dir != "/"
+            && let Some(rest) = self.cwd.strip_prefix(&self.home_dir)
+            && rest.starts_with('/')
+        {
+            format!("~{rest}")
+        } else {
+            self.cwd.clone()
+        };
+        let user_color = if self.current_role == UserRole::Admin {
+            "\x1b[1;32m"
+        } else {
+            "\x1b[1;36m"
+        };
         format!(
-            "\x1b[1;36myomi\x1b[0m:\x1b[1;33m{}\x1b[0m$ ",
-            self.cwd
+            "{user_color}{}@tsundoku\x1b[0m:\x1b[1;33m{display_cwd}\x1b[0m$ ",
+            self.current_user
         )
     }
 
@@ -343,17 +446,26 @@ impl YomiShell {
         out
     }
 
-    /// Resolves a user path against `self.cwd`, normalizing `.` and `..` cleanly.
+    /// Resolves a user path against `self.cwd` (supporting `~`, `.`, and `..`).
     pub fn resolve_path(&self, raw: &str) -> String {
         if raw.is_empty() || raw == "~" {
-            return "/".into();
+            return self.home_dir.clone();
         }
-        let combined = if raw.starts_with('/') {
-            raw.to_string()
-        } else if self.cwd == "/" {
-            format!("/{raw}")
+        let expanded = if let Some(rest) = raw.strip_prefix("~/") {
+            if self.home_dir == "/" {
+                format!("/{rest}")
+            } else {
+                format!("{}/{rest}", self.home_dir)
+            }
         } else {
-            format!("{}/{raw}", self.cwd)
+            raw.to_string()
+        };
+        let combined = if expanded.starts_with('/') {
+            expanded
+        } else if self.cwd == "/" {
+            format!("/{expanded}")
+        } else {
+            format!("{}/{expanded}", self.cwd)
         };
         // Preserve explicit `..` escape attempts above root so BunkoFS SubtreeCap can reject them!
         if raw.starts_with("..") && self.cwd == "/" {
@@ -796,9 +908,10 @@ impl YomiShell {
             "help" => (
                 0,
                 String::from(
-                    "\x1b[1;36mYomi\x1b[0m (Tsundoku OS Graph Shell M6)\n\
-                     Files (BunkoFS): ls [-l], tree, find, du, cd, pwd, cat, fude/nano, echo, touch, mkdir, cp, mv, rm [-f|-r], trash [empty], restore, stat, grep, sync\n\
-                     System & HW:     sysinfo (neofetch), top (monitor), free, df, lsblk, lspci, date, dmesg, rand, uname, uptime\n\
+                    "\x1b[1;36mYomi\x1b[0m (Tsundoku OS Graph Shell + Multi-User)\n\
+                     Files (BunkoFS): ls [-l], tree, find, du, cd [~], pwd, cat, fude/nano, echo, touch, mkdir, cp, mv, rm [-f|-r], trash [empty], restore, stat, grep, sync\n\
+                     Users & Auth:    whoami, id, users, useradd <name> <pass> [admin|standard], userdel <name>, passwd [user] <pass>, su <name> [pass], logout\n\
+                     System & HW:     fastfetch (sysinfo/neofetch), top (monitor), free, df, lsblk, lspci, date, dmesg, rand, uname, uptime\n\
                      Processes:       nodes, graph, qos <node> <rt|ui|def|bg>, pause/resume <node>, kill <node>, wire, tap, swap, poweroff\n\
                      Syntax:          FOO=bar, $FOO, $(cmd), '...', \"...\", |, >, >>, <, if/for/while\n",
                 ),
@@ -807,13 +920,156 @@ impl YomiShell {
             "true" => (0, String::new()),
             "false" => (1, String::new()),
             "pwd" => (0, format!("{}\n", self.cwd)),
+            "whoami" => (0, format!("{}\n", self.current_user)),
+            "id" => (
+                0,
+                format!(
+                    "uid={}({}) role={} home={}\n",
+                    self.current_uid,
+                    self.current_user,
+                    self.current_role.as_str(),
+                    self.home_dir
+                ),
+            ),
+            "users" => {
+                let mut out = String::from("UID   USER             ROLE      HOME\n");
+                for u in &self.users.users {
+                    let marker = if u.name == self.current_user { "*" } else { " " };
+                    out.push_str(&format!(
+                        "{:<5} {}{:<15} {:<9} {}\n",
+                        u.uid,
+                        marker,
+                        u.name,
+                        u.role.as_str(),
+                        u.home
+                    ));
+                }
+                (0, out)
+            }
+            "useradd" => {
+                if self.current_role != UserRole::Admin {
+                    return (
+                        1,
+                        "permission denied: 'useradd' requires admin role (use 'su user <pass>')\n"
+                            .into(),
+                    );
+                }
+                if args.len() < 2 {
+                    return (
+                        1,
+                        "usage: useradd <username> <password> [admin|standard]\n".into(),
+                    );
+                }
+                let uname = args[0].as_str();
+                let pass = args[1].as_str();
+                let role = if let Some(r) = args.get(2) {
+                    match UserRole::parse(r) {
+                        Some(parsed) => parsed,
+                        None => return (1, "useradd: role must be 'admin' or 'standard'\n".into()),
+                    }
+                } else {
+                    UserRole::Standard
+                };
+                let salt = fetch_salt_hex(host);
+                match self.users.add_user(uname, pass, role, &salt) {
+                    Ok(rec) => {
+                        let home = rec.home.clone();
+                        let uid = rec.uid;
+                        let role_s = rec.role.as_str();
+                        let _ = host.fs_mkdir(&home);
+                        let _ = host.fs_mkdir(&format!("{home}/Documents"));
+                        let _ = host.fs_mkdir(&format!("{home}/Scripts"));
+                        let _ = host.fs_mkdir(&format!("{home}/Trash"));
+                        let _ = self.save_users(host);
+                        (
+                            0,
+                            format!(
+                                "Created user '{uname}' (uid={uid}, role={role_s}, home={home}, SHA-256 salted)\n"
+                            ),
+                        )
+                    }
+                    Err(e) => (1, format!("useradd: {e}\n")),
+                }
+            }
+            "userdel" => {
+                if self.current_role != UserRole::Admin {
+                    return (
+                        1,
+                        "permission denied: 'userdel' requires admin role\n".into(),
+                    );
+                }
+                let Some(uname) = args.first() else {
+                    return (1, "usage: userdel <username>\n".into());
+                };
+                if uname == &self.current_user {
+                    return (1, "userdel: cannot delete the currently logged-in user\n".into());
+                }
+                match self.users.remove_user(uname) {
+                    Ok(()) => {
+                        let _ = self.save_users(host);
+                        (0, format!("Deleted user '{uname}'\n"))
+                    }
+                    Err(e) => (1, format!("userdel: {e}\n")),
+                }
+            }
+            "passwd" => {
+                let (target, new_pass) = match args {
+                    [new_p] => (self.current_user.clone(), new_p.as_str()),
+                    [user_arg, new_p] => {
+                        if user_arg != &self.current_user && self.current_role != UserRole::Admin {
+                            return (
+                                1,
+                                "permission denied: only admin can change another user's password\n"
+                                    .into(),
+                            );
+                        }
+                        (user_arg.clone(), new_p.as_str())
+                    }
+                    _ => return (1, "usage: passwd [username] <new_password>\n".into()),
+                };
+                let salt = fetch_salt_hex(host);
+                match self.users.set_password(&target, new_pass, &salt) {
+                    Ok(()) => {
+                        let _ = self.save_users(host);
+                        (
+                            0,
+                            format!("Password updated for '{target}' (re-hashed with RDRAND SHA-256 salt)\n"),
+                        )
+                    }
+                    Err(e) => (1, format!("passwd: {e}\n")),
+                }
+            }
+            "su" => {
+                let Some(target) = args.first() else {
+                    return (1, "usage: su <username> [password]\n".into());
+                };
+                let pass = args.get(1).map(String::as_str).unwrap_or("");
+                let allowed = if self.current_role == UserRole::Admin && args.len() == 1 {
+                    self.users.find(target).cloned()
+                } else {
+                    self.users.authenticate(target, pass).cloned()
+                };
+                match allowed {
+                    Some(rec) => {
+                        let name = rec.name.clone();
+                        let role_s = rec.role.as_str();
+                        self.activate_user(host, &rec);
+                        (0, format!("Switched to user '{name}' (role={role_s}, home={})\n", self.home_dir))
+                    }
+                    None => (1, format!("su: authentication failed for '{target}'\n")),
+                }
+            }
+            "logout" => {
+                self.logout_requested = true;
+                (0, format!("Logging out '{}'...\n", self.current_user))
+            }
             "echo" => {
                 let mut out = args.join(" ");
                 out.push('\n');
                 (0, out)
             }
             "cd" => {
-                let target = args.first().map(String::as_str).unwrap_or("/");
+                let target = args.first().map(String::as_str).unwrap_or("~");
                 let resolved = self.resolve_path(target);
                 match host.fs_stat(&resolved) {
                     Ok((_, _, true)) => {
@@ -930,16 +1186,18 @@ impl YomiShell {
                     return (1, "usage: rm [-f] [-r] <path>\n".into());
                 };
                 let resolved = self.resolve_path(path);
-                if force || resolved.starts_with("/Trash/") {
+                let trash = self.trash_dir();
+                let trash_prefix = format!("{trash}/");
+                if force || resolved.starts_with(&trash_prefix) {
                     match rm_path(host, &resolved, recursive) {
                         Ok(()) => (0, String::new()),
                         Err(e) => (1, format!("rm: {path}: error ({e})\n")),
                     }
                 } else {
-                    // Safe Trash (macOS / human-centric UX): move to `/Trash/<name>` instead of destroying!
-                    let _ = host.fs_mkdir("/Trash");
+                    // Safe Trash (macOS / human-centric UX): move to `$HOME/Trash/<name>` instead of destroying!
+                    let _ = host.fs_mkdir(&trash);
                     let base = resolved.rsplit('/').next().unwrap_or("item");
-                    let dest = format!("/Trash/{base}");
+                    let dest = format!("{trash}/{base}");
                     let _ = host.fs_unlink(&dest);
                     match host.fs_rename(&resolved, &dest) {
                         Ok(()) => (
@@ -953,13 +1211,14 @@ impl YomiShell {
                 }
             }
             "trash" => {
-                let _ = host.fs_mkdir("/Trash");
+                let trash = self.trash_dir();
+                let _ = host.fs_mkdir(&trash);
                 if args.first().map(String::as_str) == Some("empty") {
-                    match host.fs_readdir("/Trash") {
+                    match host.fs_readdir(&trash) {
                         Ok(entries) => {
                             let mut removed = 0usize;
                             for (name, is_dir, _) in entries {
-                                let p = format!("/Trash/{name}");
+                                let p = format!("{trash}/{name}");
                                 if rm_path(host, &p, is_dir).is_ok() {
                                     removed += 1;
                                 }
@@ -970,10 +1229,10 @@ impl YomiShell {
                         Err(e) => (1, format!("trash: error ({e})\n")),
                     }
                 } else {
-                    match host.fs_readdir("/Trash") {
+                    match host.fs_readdir(&trash) {
                         Ok(entries) if entries.is_empty() => (0, "Trash is empty.\n".into()),
                         Ok(entries) => {
-                            let mut out = String::from("\x1b[1;33m/Trash contents:\x1b[0m\n");
+                            let mut out = format!("\x1b[1;33m{trash} contents:\x1b[0m\n");
                             for (name, is_dir, size) in entries {
                                 let kind = if is_dir { "dir " } else { "file" };
                                 out.push_str(&format!("  {kind} {:>8}  {name}\n", size));
@@ -988,7 +1247,8 @@ impl YomiShell {
                 let Some(name) = args.first() else {
                     return (1, "usage: restore <name> [dest_path]\n".into());
                 };
-                let src = format!("/Trash/{}", name.trim_start_matches('/'));
+                let trash = self.trash_dir();
+                let src = format!("{trash}/{}", name.trim_start_matches('/'));
                 let dst = if let Some(custom) = args.get(1) {
                     self.resolve_path(custom)
                 } else {
@@ -1237,10 +1497,25 @@ impl YomiShell {
                 }
                 Err(e) => (1, format!("lsblk: error ({e})\n")),
             },
-            "nodes" | "graph" | "ps" | "wire" | "unwire" | "tap" | "swap" | "profile"
-            | "poweroff" | "reboot" | "free" | "lspci" | "uname" | "uptime" | "sysinfo"
-            | "neofetch" | "fetch" | "date" | "dmesg" | "rand" | "top" | "monitor" | "qos"
+            "sysinfo" | "fastfetch" | "neofetch" | "fetch" => (0, self.render_fastfetch(host)),
+            "wire" | "unwire" | "tap" | "swap" | "profile" | "poweroff" | "reboot" | "qos"
             | "pause" | "resume" | "kill" => {
+                if self.current_role != UserRole::Admin {
+                    return (
+                        1,
+                        format!(
+                            "permission denied: '{cmd}' requires admin role (use 'su user <pass>')\n"
+                        ),
+                    );
+                }
+                let full_cmd = argv.join(" ");
+                match host.shisho_command(&full_cmd) {
+                    Ok(resp) => (0, resp),
+                    Err(e) => (1, format!("shisho: {cmd} failed ({e})\n")),
+                }
+            }
+            "nodes" | "graph" | "ps" | "free" | "lspci" | "uname" | "uptime" | "date"
+            | "dmesg" | "rand" | "top" | "monitor" => {
                 let full_cmd = argv.join(" ");
                 match host.shisho_command(&full_cmd) {
                     Ok(resp) => (0, resp),
@@ -1250,6 +1525,133 @@ impl YomiShell {
             _ => (127, format!("yomi: command not found: {cmd}\n")),
         }
     }
+
+    /// Renders a Fastfetch-style system summary strictly from live hardware & FS telemetry.
+    fn render_fastfetch(&self, host: &mut dyn YomiHost) -> String {
+        let mut kv: BTreeMap<String, String> = BTreeMap::new();
+        if let Ok(raw) = host.shisho_command("hwinfo") {
+            for line in raw.lines() {
+                if let Some((k, v)) = line.split_once('=') {
+                    kv.insert(k.trim().to_string(), v.trim().to_string());
+                }
+            }
+        }
+        let get = |k: &str, fallback: &str| -> String {
+            kv.get(k)
+                .filter(|v| !v.is_empty())
+                .cloned()
+                .unwrap_or_else(|| fallback.to_string())
+        };
+
+        let cpu_brand = get("cpu_brand", "unknown");
+        let cpu_vendor = get("cpu_vendor", "");
+        let hypervisor = get("hypervisor", "unknown");
+        let cores = get("cores", "1");
+        let tsc_mhz = get("tsc_mhz", "0");
+        let features = get("features", "none");
+        let mem_used_kib: u64 = get("mem_used_kib", "0").parse().unwrap_or(0);
+        let mem_total_kib: u64 = get("mem_total_kib", "0").parse().unwrap_or(0);
+        let mem_kernel_kib: u64 = get("mem_kernel_kib", "0").parse().unwrap_or(0);
+        let mem_pct = (mem_used_kib * 100).checked_div(mem_total_kib).unwrap_or(0);
+        let lfb_w = get("lfb_w", "0");
+        let lfb_h = get("lfb_h", "0");
+        let lfb_bpp = get("lfb_bpp", "0");
+        let up_ms: u64 = get("uptime_ms", "0").parse().unwrap_or(0);
+        let nodes = get("nodes", "0");
+        let wires = get("wires", "0");
+        let zc_pages = get("zc_pages", "0");
+        let profile = get("profile", "unknown");
+        let rtc_utc = get("rtc_utc", "unknown");
+
+        let term_sz = host
+            .shisho_command("termsize")
+            .ok()
+            .and_then(|s| {
+                let mut it = s.split_whitespace();
+                let c = it.next()?;
+                let r = it.next()?;
+                Some(format!("{c}x{r}"))
+            })
+            .unwrap_or_else(|| "unknown".into());
+
+        let storage_line = match host.fs_statfs() {
+            Ok((total_b, used_b, gen_id, inodes, used_inodes, bsz)) => {
+                let total_k = (total_b * u64::from(bsz)) / 1024;
+                let used_k = (used_b * u64::from(bsz)) / 1024;
+                let pct = (used_b * 100).checked_div(total_b).unwrap_or(0);
+                format!(
+                    "{used_k} KiB / {total_k} KiB ({pct}%, {used_inodes}/{inodes} inodes, gen {gen_id})"
+                )
+            }
+            Err(_) => "unavailable".into(),
+        };
+
+        let up_secs = up_ms / 1000;
+        let up_mins = up_secs / 60;
+        let up_rem = up_secs % 60;
+
+        let logo = [
+            "\x1b[1;36m  _______                    __      __        \x1b[0m",
+            "\x1b[1;36m /_  __(_)_ ____  ___  ___  / /____ / /____ __ \x1b[0m",
+            "\x1b[1;36m  / / (_-< / / / / _ \\/ _ \\/  '_/ // /  '_// / \x1b[0m",
+            "\x1b[1;36m /_/ /___/\\_,_/_//_/_/_//_/_/\\_\\\\_,_/_/\\_\\\\_,_/\x1b[0m",
+            "                                               ",
+        ];
+
+        let cpu_display = if cpu_vendor.is_empty() || cpu_brand.contains(&cpu_vendor) {
+            format!("{cpu_brand} ({cores}T @ ~{tsc_mhz} MHz)")
+        } else {
+            format!("{cpu_brand} [{cpu_vendor}] ({cores}T @ ~{tsc_mhz} MHz)")
+        };
+
+        let header = format!(
+            "\x1b[1;32m{}@tsundoku\x1b[0m (\x1b[1;36m{}\x1b[0m, uid={})",
+            self.current_user,
+            self.current_role.as_str(),
+            self.current_uid
+        );
+        let rows = [
+            header,
+            "----------------------------------------------".into(),
+            format!(
+                "\x1b[1;33mOS:\x1b[0m       Tsundoku OS {} x86_64 ({profile})",
+                env!("CARGO_PKG_VERSION")
+            ),
+            format!("\x1b[1;33mHost:\x1b[0m     {hypervisor}"),
+            format!("\x1b[1;33mCPU:\x1b[0m      {cpu_display}"),
+            format!("\x1b[1;33mFlags:\x1b[0m    {features}"),
+            format!(
+                "\x1b[1;33mMemory:\x1b[0m   {} MiB / {} MiB ({mem_pct}% | kernel {mem_kernel_kib} KiB)",
+                mem_used_kib / 1024,
+                mem_total_kib / 1024
+            ),
+            format!("\x1b[1;33mDisk:\x1b[0m     {storage_line}"),
+            format!("\x1b[1;33mDisplay:\x1b[0m  {lfb_w}x{lfb_h} @ {lfb_bpp}bpp (term {term_sz})"),
+            format!("\x1b[1;33mGraph:\x1b[0m    {nodes} nodes, {wires} wires, {zc_pages} Zero-Copy pages"),
+            format!("\x1b[1;33mClock:\x1b[0m    {rtc_utc}"),
+            format!("\x1b[1;33mUptime:\x1b[0m   {up_mins}m {up_rem}s"),
+        ];
+
+        let mut out = String::new();
+        for (i, info) in rows.iter().enumerate() {
+            let l = if i < logo.len() { logo[i] } else { logo[4] };
+            out.push_str(l);
+            out.push_str("  ");
+            out.push_str(info);
+            out.push('\n');
+        }
+        out
+    }
+}
+
+fn fetch_salt_hex(host: &mut dyn YomiHost) -> String {
+    if let Ok(raw) = host.shisho_command("rand") {
+        let trimmed = raw.trim().trim_start_matches("0x");
+        if trimmed.len() >= 16 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return trimmed[..16].to_ascii_lowercase();
+        }
+    }
+    "5453554e444f4b55".into()
 }
 
 fn rm_path(host: &mut dyn YomiHost, path: &str, recursive: bool) -> Result<(), i32> {
@@ -1656,5 +2058,46 @@ fi
         assert_eq!(st_emp, 0);
         assert!(emp_out.contains("1 item(s)"));
         assert!(host.fs_stat("/Trash/doc.txt").is_err());
+    }
+
+    #[test]
+    fn sha256_and_multiuser_auth_roles_and_fastfetch_work() {
+        // FIPS 180-4 SHA-256 standard vector for "abc".
+        assert_eq!(
+            auth::sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+
+        let mut host = MockHost::new();
+        let mut sh = YomiShell::new();
+        sh.load_users(&mut host);
+
+        let (st, who) = sh.eval_line_captured(&mut host, "whoami");
+        assert_eq!(st, 0);
+        assert_eq!(who.trim(), "user");
+
+        // Admin creates a standard user `alice` with password `secret`.
+        let (st_add, _) = sh.eval_line_captured(&mut host, "useradd alice secret standard");
+        assert_eq!(st_add, 0);
+        assert!(host.fs_stat("/alice/Trash").is_ok());
+
+        // Switching to `alice` with wrong password fails, right password succeeds.
+        let (st_bad, _) = sh.eval_line_captured(&mut host, "su alice wrong");
+        assert_ne!(st_bad, 0);
+        let (st_ok, _) = sh.eval_line_captured(&mut host, "su alice secret");
+        assert_eq!(st_ok, 0);
+        assert_eq!(sh.current_user, "alice");
+        assert_eq!(sh.current_role, UserRole::Standard);
+
+        // Standard user cannot run privileged node-control or user-admin commands.
+        let (st_deny, out_deny) = sh.eval_line_captured(&mut host, "kill fb-console");
+        assert_eq!(st_deny, 1);
+        assert!(out_deny.contains("permission denied"));
+
+        // Switch back to admin `user` and delete `alice`.
+        let (st_back, _) = sh.eval_line_captured(&mut host, "su user tsundoku");
+        assert_eq!(st_back, 0);
+        let (st_del, _) = sh.eval_line_captured(&mut host, "userdel alice");
+        assert_eq!(st_del, 0);
     }
 }

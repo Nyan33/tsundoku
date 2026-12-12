@@ -1690,44 +1690,180 @@ fn handle_shell_command(
                 out.push_str("ERR failed to spawn pci-bus\n");
             }
         }
-        "sysinfo" | "neofetch" | "fetch" => {
+        "hwinfo" | "sysinfo" | "neofetch" | "fastfetch" | "fetch" => {
             let (total_f, free_f) = ctrl.query_sysinfo(client, 0);
             let (up_ms, tsc_mhz) = ctrl.query_sysinfo(client, 1);
             let (zc_pages, nodes) = ctrl.query_sysinfo(client, 2);
             let (wh, bpp_k) = ctrl.query_sysinfo(client, 3);
+            let (unix_s, _) = ctrl.query_sysinfo(client, 4);
+            let (b0, b1) = ctrl.query_sysinfo(client, 5);
+            let (b2, b3) = ctrl.query_sysinfo(client, 6);
+            let (b4, b5) = ctrl.query_sysinfo(client, 7);
+            let (v0, v1) = ctrl.query_sysinfo(client, 8);
+            let (h0, h1) = ctrl.query_sysinfo(client, 9);
+            let (prof_rec, _) = ctrl.query_sysinfo(client, 10);
+
+            let mut brand_raw = [0u8; 48];
+            brand_raw[0..8].copy_from_slice(&b0.to_le_bytes());
+            brand_raw[8..16].copy_from_slice(&b1.to_le_bytes());
+            brand_raw[16..24].copy_from_slice(&b2.to_le_bytes());
+            brand_raw[24..32].copy_from_slice(&b3.to_le_bytes());
+            brand_raw[32..40].copy_from_slice(&b4.to_le_bytes());
+            brand_raw[40..48].copy_from_slice(&b5.to_le_bytes());
+            let brand_end = brand_raw.iter().position(|&c| c == 0).unwrap_or(48);
+            let cpu_brand = core::str::from_utf8(&brand_raw[..brand_end])
+                .unwrap_or("x86_64")
+                .trim();
+
+            let mut vbuf = [0u8; 16];
+            vbuf[0..8].copy_from_slice(&v0.to_le_bytes());
+            vbuf[8..16].copy_from_slice(&v1.to_le_bytes());
+            let cpu_vendor = core::str::from_utf8(&vbuf[0..12])
+                .unwrap_or("unknown")
+                .trim_matches('\0')
+                .trim();
+            let mut f4 = [0u8; 4];
+            f4.copy_from_slice(&vbuf[12..16]);
+            let feats = u32::from_le_bytes(f4);
+
+            let mut hbuf = [0u8; 16];
+            hbuf[0..8].copy_from_slice(&h0.to_le_bytes());
+            hbuf[8..16].copy_from_slice(&h1.to_le_bytes());
+            let hv_raw = core::str::from_utf8(&hbuf[0..12])
+                .unwrap_or("")
+                .trim_matches('\0')
+                .trim();
+            let hv_label = match hv_raw {
+                "" => "Bare Metal",
+                "TCGTCGTCGTCG" => "QEMU TCG",
+                "KVMKVMKVM" => "KVM",
+                "Microsoft Hv" => "Hyper-V",
+                "VMwareVMware" => "VMware",
+                "VBoxVBoxVBox" => "VirtualBox",
+                other => other,
+            };
+            f4.copy_from_slice(&hbuf[12..16]);
+            let cpu_meta = u32::from_le_bytes(f4);
+            let logical_cpus = (cpu_meta & 0xFFFF).max(1);
+
             let w = wh & 0xFFFF_FFFF;
             let h = wh >> 32;
             let bpp = bpp_k & 0xFFFF_FFFF;
-            let used_mib = ((total_f.saturating_sub(free_f)) * 4) / 1024;
-            let total_mib = (total_f * 4) / 1024;
+            let kernel_f = bpp_k >> 32;
+            let used_f = total_f.saturating_sub(free_f);
+            let is_release = (prof_rec >> 63) != 0;
+            let active_wires = graph.wires.iter().filter(|w| w.active).count() as u64;
+            let (year, month, day, hour, min, sec) = unix_to_utc(unix_s);
 
-            out.push_str("\x1b[1;36m  _______                    __      __        \x1b[0m  \x1b[1;33mOS:\x1b[0m      Tsundoku OS 64-bit (M6)\n");
-            out.push_str("\x1b[1;36m /_  __(_)_ ____  ___  ___  / /____ / /____ __ \x1b[0m  \x1b[1;33mKernel:\x1b[0m  Hon (Ring 0 Graph Microkernel)\n");
-            out.push_str("\x1b[1;36m  / / (_-< / / / / _ \\/ _ \\/  '_/ // /  '_// / \x1b[0m  \x1b[1;33mShell:\x1b[0m   Yomi + Shisho Patchbay\n");
-            out.push_str("\x1b[1;36m /_/ /___/\\_,_/_//_/_/_//_/_/\\_\\\\_,_/_/\\_\\\\_,_/\x1b[0m  \x1b[1;33mCPU:\x1b[0m     x86_64 (~");
-            out.push_u64(tsc_mhz);
-            out.push_str(" MHz TSC)\n");
-            out.push_str("                                                 \x1b[1;33mMemory:\x1b[0m  ");
-            out.push_u64(used_mib);
-            out.push_str(" MiB / ");
-            out.push_u64(total_mib);
-            out.push_str(" MiB\n");
-            out.push_str("                                                 \x1b[1;33mDisplay:\x1b[0m ");
-            out.push_u64(w);
-            out.push_str("x");
-            out.push_u64(h);
-            out.push_str(" @ ");
-            out.push_u64(bpp);
-            out.push_str("bpp (Limine LFB)\n");
-            out.push_str("                                                 \x1b[1;33mStorage:\x1b[0m BunkoFS v1 over VirtIO-Blk PCI\n");
-            out.push_str("                                                 \x1b[1;33mGraph:\x1b[0m   ");
-            out.push_u64(nodes);
-            out.push_str(" active nodes, ");
-            out.push_u64(zc_pages);
-            out.push_str(" Zero-Copy pages\n");
-            out.push_str("                                                 \x1b[1;33mUptime:\x1b[0m  ");
-            out.push_u64(up_ms / 1000);
-            out.push_str("s\n");
+            if verb == "hwinfo" {
+                out.push_str("cpu_brand=");
+                out.push_str(cpu_brand);
+                out.push_str("\ncpu_vendor=");
+                out.push_str(cpu_vendor);
+                out.push_str("\nhypervisor=");
+                out.push_str(hv_label);
+                out.push_str("\ncores=");
+                out.push_u64(u64::from(logical_cpus));
+                out.push_str("\ntsc_mhz=");
+                out.push_u64(tsc_mhz);
+                out.push_str("\nfeatures=");
+                let mut first = true;
+                for (bit, label) in [
+                    (1u32 << 0, "SSE2"),
+                    (1u32 << 1, "SSE4.2"),
+                    (1u32 << 2, "AVX"),
+                    (1u32 << 3, "AES"),
+                    (1u32 << 4, "RDRAND"),
+                    (1u32 << 5, "PCID"),
+                    (1u32 << 7, "x2APIC"),
+                ] {
+                    if (feats & bit) != 0 {
+                        if !first {
+                            out.push_str(" ");
+                        }
+                        out.push_str(label);
+                        first = false;
+                    }
+                }
+                out.push_str("\nmem_used_kib=");
+                out.push_u64(used_f * 4);
+                out.push_str("\nmem_total_kib=");
+                out.push_u64(total_f * 4);
+                out.push_str("\nmem_kernel_kib=");
+                out.push_u64(kernel_f * 4);
+                out.push_str("\nlfb_w=");
+                out.push_u64(w);
+                out.push_str("\nlfb_h=");
+                out.push_u64(h);
+                out.push_str("\nlfb_bpp=");
+                out.push_u64(bpp);
+                out.push_str("\nuptime_ms=");
+                out.push_u64(up_ms);
+                out.push_str("\nnodes=");
+                out.push_u64(nodes);
+                out.push_str("\nwires=");
+                out.push_u64(active_wires);
+                out.push_str("\nzc_pages=");
+                out.push_u64(zc_pages);
+                out.push_str("\nprofile=");
+                out.push_str(if is_release { "release" } else { "debug" });
+                out.push_str("\nrtc_utc=");
+                out.push_u64(u64::from(year));
+                out.push_str("-");
+                if month < 10 {
+                    out.push_str("0");
+                }
+                out.push_u64(u64::from(month));
+                out.push_str("-");
+                if day < 10 {
+                    out.push_str("0");
+                }
+                out.push_u64(u64::from(day));
+                out.push_str(" ");
+                if hour < 10 {
+                    out.push_str("0");
+                }
+                out.push_u64(u64::from(hour));
+                out.push_str(":");
+                if min < 10 {
+                    out.push_str("0");
+                }
+                out.push_u64(u64::from(min));
+                out.push_str(":");
+                if sec < 10 {
+                    out.push_str("0");
+                }
+                out.push_u64(u64::from(sec));
+                out.push_str(" UTC\n");
+            } else {
+                let used_mib = (used_f * 4) / 1024;
+                let total_mib = (total_f * 4) / 1024;
+                out.push_str("CPU: ");
+                out.push_str(cpu_brand);
+                out.push_str(" (");
+                out.push_u64(u64::from(logical_cpus));
+                out.push_str("t @ ");
+                out.push_u64(tsc_mhz);
+                out.push_str(" MHz, ");
+                out.push_str(hv_label);
+                out.push_str(")\nMemory: ");
+                out.push_u64(used_mib);
+                out.push_str(" MiB / ");
+                out.push_u64(total_mib);
+                out.push_str(" MiB\nDisplay: ");
+                out.push_u64(w);
+                out.push_str("x");
+                out.push_u64(h);
+                out.push_str(" @ ");
+                out.push_u64(bpp);
+                out.push_str("bpp\nGraph: ");
+                out.push_u64(nodes);
+                out.push_str(" nodes, ");
+                out.push_u64(active_wires);
+                out.push_str(" wires, ");
+                out.push_u64(zc_pages);
+                out.push_str(" ZC pages\n");
+            }
         }
         _ => {
             out.push_str("shisho: unsupported command\n");
@@ -1809,11 +1945,11 @@ fn run_m6_yomi_selftest(
     let mut sh_out = client.open_writer(12).expect("open sh_out slot 12");
     let sh_wait = WaitMask::bit(11).unwrap();
 
-    // Service the 10 Shisho commands sent by `yomi` (`nodes`, `wire`, `tap`, `free`, `lspci`, `top`, `qos`, `date`, `dmesg`, `rand`).
+    // Service the 13 Shisho commands sent by `yomi` (`nodes`, `wire`, `tap`, `free`, `lspci`, `top`, `qos`, `date`, `dmesg`, `hwinfo`, `termsize`, `rand` x2).
     let mut handled = 0usize;
     let mut cmd_buf = [0u8; 256];
     let mut cmd_len = 0usize;
-    for _ in 0..600 {
+    for _ in 0..800 {
         while let Ok(slot) = sh_in.try_pop() {
             let take = (slot.len as usize).min(48).min(cmd_buf.len() - cmd_len);
             cmd_buf[cmd_len..cmd_len + take].copy_from_slice(&slot.payload[..take]);
@@ -1826,7 +1962,7 @@ fn run_m6_yomi_selftest(
                 handled += 1;
             }
         }
-        if handled >= 10 {
+        if handled >= 13 {
             break;
         }
         let _ = client.sync(sh_wait, SyncFlags::WAIT_ANY, 20_000_000);

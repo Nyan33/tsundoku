@@ -388,6 +388,8 @@ impl YomiHost for RingYomiHost {
             })
             .unwrap_or((156, 48));
 
+        // Hide hardware underline cursor while Fude renders its own reverse-video editor cursor.
+        self.write_stdout("\x1b[?25l");
         let mut editor = FudeEditor::new(path, &initial, cols, rows);
         let first_frame = editor.render();
         self.write_stdout(&first_frame);
@@ -425,8 +427,8 @@ impl YomiHost for RingYomiHost {
             let _ = node_loop.wait_or_poll(&self.client, key_wait, u64::MAX, || has_key);
         }
 
-        // Restore clean shell screen after exiting Fude.
-        self.write_stdout("\x1b[0m\x1b[2J\x1b[H");
+        // Restore clean shell screen and blinking hardware cursor after exiting Fude.
+        self.write_stdout("\x1b[0m\x1b[2J\x1b[H\x1b[?25h");
         Ok(())
     }
 
@@ -496,13 +498,18 @@ pub extern "C" fn _start(cp_ptr: *const ControlPage) -> ! {
         next_req_id: 1,
     };
 
-    host.mount_subtree("/home/user")
-        .expect("Yomi MountSubtree(/home/user)");
+    if host.client.is_self_test_mode() {
+        host.mount_subtree("/home/user")
+            .expect("Yomi MountSubtree(/home/user)");
+    } else {
+        host.mount_subtree("/home")
+            .expect("Yomi MountSubtree(/home)");
+    }
 
     let mut shell = YomiShell::new();
     shell.load_history(&mut host);
 
-    // Automated M6 QEMU self-test mode: run `test.yomi` + Patchbay `nodes`/`wire`/`tap` commands.
+    // Automated M6 QEMU self-test mode: run `test.yomi` + Patchbay + M7.8 + fastfetch + multi-user auth checks.
     if host.client.is_self_test_mode() {
         let (st, out) = shell.eval_line_captured(&mut host, "run /test.yomi; echo STATUS:$?");
         let dbg = format!("yomi script st={st} out={}", out.trim());
@@ -524,7 +531,9 @@ pub extern "C" fn _start(cp_ptr: *const ControlPage) -> ! {
             let (st_q, out_q) = shell.eval_line_captured(&mut host, "qos bunko-fs interactive");
             let (st_dt, out_dt) = shell.eval_line_captured(&mut host, "date");
             let (st_dm, out_dm) = shell.eval_line_captured(&mut host, "dmesg");
-            // M7.8 live BunkoFS v2 checks BEFORE `rand` (command #10) so Shisho doesn't tear down early!
+            // Live real-hardware fastfetch (sends hwinfo + termsize to Shisho)
+            let (st_ff, out_ff) = shell.eval_line_captured(&mut host, "fastfetch");
+            // M7.8 live BunkoFS v2 checks: tree/find/du + safe Trash/restore
             let (st_tr, out_tr) = shell.eval_line_captured(&mut host, "tree /");
             let (st_fn, out_fn) = shell.eval_line_captured(&mut host, "find guide /");
             let (st_du, out_du) = shell.eval_line_captured(&mut host, "du /");
@@ -538,6 +547,14 @@ pub extern "C" fn _start(cp_ptr: *const ControlPage) -> ! {
             let (st_ct, out_ct) =
                 shell.eval_line_captured(&mut host, "cat /demo/trash_test.txt");
             let _ = shell.eval_line_captured(&mut host, "rm -f /demo/trash_test.txt");
+            // Live multi-user SHA-256 auth + role enforcement check (`useradd` sends 1 `rand` to Shisho)
+            let (st_ua, _) =
+                shell.eval_line_captured(&mut host, "useradd alice secret standard");
+            let (st_su, _) = shell.eval_line_captured(&mut host, "su alice secret");
+            let (st_dn, out_dn) = shell.eval_line_captured(&mut host, "kill fb-console");
+            let (st_sb, _) = shell.eval_line_captured(&mut host, "su user tsundoku");
+            let (st_ud, _) = shell.eval_line_captured(&mut host, "userdel alice");
+            let _ = shell.eval_line_captured(&mut host, "rm -rf /alice");
             let (st_rn, out_rn) = shell.eval_line_captured(&mut host, "rand");
             if st_n == 0
                 && out_n.contains("bunko-fs")
@@ -559,6 +576,10 @@ pub extern "C" fn _start(cp_ptr: *const ControlPage) -> ! {
                 && out_dt.contains("UTC")
                 && st_dm == 0
                 && (out_dm.contains("[HON]") || out_dm.contains("[MM]") || out_dm.contains("[TEST]"))
+                && st_ff == 0
+                && out_ff.contains("CPU:")
+                && out_ff.contains("Disk:")
+                && out_ff.contains("KiB")
                 && st_rn == 0
                 && out_rn.starts_with("0x")
                 && st_tr == 0
@@ -574,6 +595,12 @@ pub extern "C" fn _start(cp_ptr: *const ControlPage) -> ! {
                 && st_rs == 0
                 && st_ct == 0
                 && out_ct.trim() == "keep"
+                && st_ua == 0
+                && st_su == 0
+                && st_dn == 1
+                && out_dn.contains("permission denied")
+                && st_sb == 0
+                && st_ud == 0
             {
                 sys_debug_log("M6_YOMI_PATCHBAY_OK");
             }
@@ -585,21 +612,16 @@ pub extern "C" fn _start(cp_ptr: *const ControlPage) -> ! {
         }
     }
 
-    // Interactive mode: wait for keyboard + console and enter full LineEditor REPL!
+    // Interactive mode: wait for keyboard + console, load BunkoFS user DB, and run login + REPL!
     host.key_in = Some(host.client.wait_open_reader(0));
     if host.text_out.is_none() {
         host.text_out = Some(host.client.wait_open_writer(1));
     }
 
+    shell.load_users(&mut host);
     sys_debug_log("yomi interactive shell ready");
 
-    host.write_stdout(
-        "\x1b[2J\x1b[H\
-         \x1b[1;36m==================================================================\x1b[0m\n\
-         \x1b[1;33m  Tsundoku OS 64-bit | Yomi + Fude + BunkoFS v2 + Activity Monitor\x1b[0m\n\
-         \x1b[1;36m==================================================================\x1b[0m\n\
-         Try \x1b[1;32msysinfo\x1b[0m, \x1b[1;32mtop\x1b[0m, \x1b[1;32mtree\x1b[0m, \x1b[1;32mtrash\x1b[0m, \x1b[1;32mfude Documents/guide.txt\x1b[0m, \x1b[1;32mdate\x1b[0m, or \x1b[1;32mhelp\x1b[0m.\n\n",
-    );
+    run_login_prompt(&mut host, &mut shell);
 
     let mut editor = LineEditor::new();
     redraw_line(&mut host, &shell, &editor);
@@ -700,6 +722,10 @@ pub extern "C" fn _start(cp_ptr: *const ControlPage) -> ! {
                     host.write_stdout("\n");
                     shell.record_history(&mut host, &line);
                     let _ = shell.eval_line(&mut host, &line);
+                    if shell.logout_requested {
+                        run_login_prompt(&mut host, &mut shell);
+                        editor = LineEditor::new();
+                    }
                     redraw_line(&mut host, &shell, &editor);
                 }
                 EditAction::None => {}
@@ -708,6 +734,91 @@ pub extern "C" fn _start(cp_ptr: *const ControlPage) -> ! {
 
         let has_key = host.key_in.as_ref().is_some_and(|k| k.available() > 0);
         let _ = node_loop.wait_or_poll(&host.client, key_wait, u64::MAX, || has_key);
+    }
+}
+
+fn read_interactive_field(host: &mut RingYomiHost, mask_char: Option<u8>) -> String {
+    let key_wait = WaitMask::bit(0).unwrap();
+    let node_loop = NodeLoop::new(64);
+    let mut buf = Vec::<u8>::new();
+    loop {
+        loop {
+            let maybe_slot = match host.key_in.as_mut() {
+                Some(k) => k.try_pop().ok(),
+                None => None,
+            };
+            let Some(slot) = maybe_slot else {
+                break;
+            };
+            let Some(key) = KeyEventPayload::from_msg_slot(&slot) else {
+                continue;
+            };
+            if key.pressed == 0 || key.modifiers.contains(KeyModifiers::EXTENDED) {
+                continue;
+            }
+            match key.codepoint {
+                0x0A => {
+                    host.write_stdout("\n");
+                    return String::from_utf8(buf).unwrap_or_default();
+                }
+                0x08 => {
+                    if !buf.is_empty() {
+                        buf.pop();
+                        host.write_stdout("\x08");
+                    }
+                }
+                0x20..=0x7E => {
+                    if buf.len() < 48 {
+                        let ch = key.codepoint as u8;
+                        buf.push(ch);
+                        let shown = [mask_char.unwrap_or(ch)];
+                        if let Ok(s) = core::str::from_utf8(&shown) {
+                            host.write_stdout(s);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let has_key = host.key_in.as_ref().is_some_and(|k| k.available() > 0);
+        let _ = node_loop.wait_or_poll(&host.client, key_wait, u64::MAX, || has_key);
+    }
+}
+
+fn run_login_prompt(host: &mut RingYomiHost, shell: &mut YomiShell) {
+    shell.logout_requested = false;
+    host.write_stdout(
+        "\x1b[0m\x1b[2J\x1b[H\x1b[?25h\
+         \x1b[1;36m==================================================================\x1b[0m\n\
+         \x1b[1;33m  Tsundoku OS 64-bit | Multi-User Login (SHA-256 Capability Auth)\x1b[0m\n\
+         \x1b[1;36m==================================================================\x1b[0m\n\
+         Accounts: \x1b[1;32muser\x1b[0m (password: \x1b[1;33mtsundoku\x1b[0m, admin)  |  \x1b[1;36mguest\x1b[0m (empty pass, standard)\n\n",
+    );
+
+    loop {
+        host.write_stdout("\x1b[1;36mtsundoku login:\x1b[0m ");
+        let raw_user = read_interactive_field(host, None);
+        let username = raw_user.trim();
+        if username.is_empty() {
+            continue;
+        }
+        host.write_stdout("\x1b[1;36mPassword:\x1b[0m ");
+        let password = read_interactive_field(host, Some(b'*'));
+        match shell.login_as(host, username, &password) {
+            Ok(()) => {
+                host.write_stdout(&format!(
+                    "\n\x1b[1;32mWelcome, {}!\x1b[0m (role=\x1b[1;36m{}\x1b[0m, home=\x1b[1;33m{}\x1b[0m)\n\
+                     Try \x1b[1;32mfastfetch\x1b[0m, \x1b[1;32mtop\x1b[0m, \x1b[1;32musers\x1b[0m, \x1b[1;32mtree\x1b[0m, \x1b[1;32mfude Documents/guide.txt\x1b[0m, \x1b[1;32mlogout\x1b[0m, or \x1b[1;32mhelp\x1b[0m.\n\n",
+                    shell.current_user,
+                    shell.current_role.as_str(),
+                    shell.home_dir
+                ));
+                return;
+            }
+            Err(msg) => {
+                host.write_stdout(&format!("\x1b[1;31m{msg}\x1b[0m\n\n"));
+            }
+        }
     }
 }
 

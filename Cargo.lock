@@ -246,6 +246,7 @@ name = "xtask"
 version = "0.1.0"
 dependencies = [
  "tsundoku-bunkofs",
+ "tsundoku-yomi",
 ]
 
 [[package]]
