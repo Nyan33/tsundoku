@@ -280,9 +280,10 @@ fn test_m2_ring3_graph(graph: BootGraph, primary_fb: Option<BootFramebuffer>) {
             hal::halt();
         }
         let reclaimed = ipc::ORACLE_UAM_RECLAIMED_FRAMES.load(Ordering::SeqCst);
+        let expected_reclaimed = (tsundoku_abi::DEFAULT_USER_ARENA_PAGES - 16) as u32;
         assert_eq!(
-            reclaimed, 16,
-            "Expected exactly 16 remaining owned frames reclaimed from dead uam-probe, got {reclaimed}"
+            reclaimed, expected_reclaimed,
+            "Expected exactly {expected_reclaimed} remaining owned frames reclaimed from dead uam-probe, got {reclaimed}"
         );
         crate::kprintln!("[TEST] PASS: m3_use_after_move_pf");
     }

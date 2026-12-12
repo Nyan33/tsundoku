@@ -1,3 +1,4 @@
+mod bunko;
 mod esp;
 mod limine_fetch;
 mod qemu;
@@ -54,6 +55,7 @@ fn main() -> ExitCode {
         "check-env" => cmd_check_env(&rest),
         "build-kernel" => cmd_build_kernel(&rest),
         "build-nodes" => cmd_build_nodes(&rest),
+        "mkfs-bunko" => cmd_mkfs_bunko(&rest),
         "run" => cmd_run(&rest),
         "test" => cmd_test(&rest),
         "-h" | "--help" | "help" => {
@@ -75,6 +77,7 @@ fn print_usage() {
          \tcargo xtask check-env [--require-qemu]                Verify Rust toolchain, target, and QEMU/OVMF\n\
          \tcargo xtask build-kernel [--release] [--features ...] Build tsundoku-kernel ELF64 for {TARGET_TRIPLE}\n\
          \tcargo xtask build-nodes [--release]                   Build Ring 3 Patchbay node ELF64 binaries\n\
+         \tcargo xtask mkfs-bunko [--output PATH] [--size-mb N]  Generate a populated 64-bit BunkoFS v1 disk image\n\
          \tcargo xtask run [--release]                           Boot Hon + Ring 3 nodes in QEMU (UEFI/Limine)\n\
          \tcargo xtask test [--release]                          Run headless QEMU M1–M4 self-test oracle"
     );
@@ -242,6 +245,62 @@ fn cmd_build_nodes(args: &[String]) -> ExitCode {
                 let size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
                 println!("[OK] Built Ring 3 node '{name}': {} ({size} bytes)", path.display());
             }
+            ExitCode::SUCCESS
+        }
+        Err(msg) => {
+            eprintln!("[FAIL] {msg}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn cmd_mkfs_bunko(args: &[String]) -> ExitCode {
+    let root = workspace_root();
+    let mut output = root.join("target").join("bunko.img");
+    let mut size_mb = 8u64;
+    let mut i = 0;
+
+    while i < args.len() {
+        match args[i].as_str() {
+            "--output" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    eprintln!("[FAIL] --output requires a path");
+                    return ExitCode::FAILURE;
+                };
+                output = PathBuf::from(val);
+            }
+            "--size-mb" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    eprintln!("[FAIL] --size-mb requires an integer");
+                    return ExitCode::FAILURE;
+                };
+                match val.parse::<u64>() {
+                    Ok(v) if v >= 1 => size_mb = v,
+                    _ => {
+                        eprintln!("[FAIL] invalid --size-mb value: {val}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+            other => {
+                eprintln!("[FAIL] unknown mkfs-bunko flag: {other}");
+                return ExitCode::FAILURE;
+            }
+        }
+        i += 1;
+    }
+
+    match bunko::build_bunko_image(&root, &output, size_mb) {
+        Ok(path) => {
+            let bytes = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            println!(
+                "[OK] Generated 64-bit BunkoFS v1 disk image: {} ({} bytes / {} MiB)",
+                path.display(),
+                bytes,
+                bytes / (1024 * 1024)
+            );
             ExitCode::SUCCESS
         }
         Err(msg) => {

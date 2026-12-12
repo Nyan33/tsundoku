@@ -7,11 +7,13 @@ use core::sync::atomic::Ordering;
 
 pub use tsundoku_abi as abi;
 pub use tsundoku_abi::{
-    AbiError, BannerFrameMeta, ConsoleTextChunk, ControlOp, ControlPage, FrameCapId,
-    FramebufferMeta, IrqEventPayload, KeyEventPayload, KeyModifiers, MAX_BOUND_PORTS, MsgFlags,
-    MsgSlot, NodeId, PAGE_SIZE, PagePerms, PageTransferDesc, PortDirection, PortId, PortState,
-    RING_SLOTS_OFFSET, RingHeader, SYS_DEBUG_LOG_NR, SYS_SYNC_NR, SchemaId, ShishoControlCmd,
-    ShishoControlReply, SpawnCapFlags, SyncFlags, WaitMask, schema,
+    AbiError, BannerFrameMeta, BlkIoOp, BlkIoPageMeta, BlkIoReply, BlkIoRequest, ConsoleTextChunk,
+    ControlOp, ControlPage, DmaRegionMeta, FrameCapId, FramebufferMeta, FsDeltaEvent, FsDeltaKind,
+    FsRpcOp, FsRpcPageMeta, FsRpcReply, FsRpcRequest, IrqEventPayload, KeyEventPayload,
+    KeyModifiers, MAX_BOUND_PORTS, MsgFlags, MsgSlot, NodeId, PAGE_SIZE, PagePerms,
+    PageTransferDesc, PciDeviceMeta, PortDirection, PortId, PortState, RING_SLOTS_OFFSET,
+    RingHeader, SYS_DEBUG_LOG_NR, SYS_SYNC_NR, SchemaId, ShishoControlCmd, ShishoControlReply,
+    SpawnCapFlags, SyncFlags, WaitMask, schema,
 };
 
 /// Invokes the single Tsundoku OS synchronization syscall (`sys_sync`).
@@ -319,6 +321,28 @@ impl ControlPageClient {
     #[inline]
     pub fn is_self_test_mode(&self) -> bool {
         (self.page().boot_flags & ControlPage::BOOT_FLAG_SELF_TEST) != 0
+    }
+
+    /// Returns the node's pinned physically contiguous DMA buffer metadata (if granted via `DmaCap`).
+    #[inline]
+    pub fn dma_region(&self) -> Option<DmaRegionMeta> {
+        let dma = self.page().dma;
+        if dma.vaddr != 0 && dma.size > 0 {
+            Some(dma)
+        } else {
+            None
+        }
+    }
+
+    /// Returns the node's granted PCI device descriptor (if spawned with a PCI capability).
+    #[inline]
+    pub fn pci_device(&self) -> Option<PciDeviceMeta> {
+        let pci = self.page().pci_dev;
+        if pci.vendor_id != 0 && pci.vendor_id != 0xFFFF {
+            Some(pci)
+        } else {
+            None
+        }
     }
 
     pub fn open_reader(&self, slot: u8) -> Option<RingReader> {

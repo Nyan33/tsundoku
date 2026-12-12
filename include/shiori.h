@@ -151,6 +151,28 @@ typedef struct ShioriFramebufferMeta {
     uint16_t pixel_format;
 } ShioriFramebufferMeta;
 
+typedef struct ShioriDmaRegionMeta {
+    uint64_t vaddr;
+    uint64_t paddr;
+    uint64_t size;
+} ShioriDmaRegionMeta;
+
+typedef struct ShioriPciDeviceMeta {
+    uint64_t bar0_addr;
+    uint64_t bar0_size;
+    uint16_t vendor_id;
+    uint16_t device_id;
+    uint8_t bus;
+    uint8_t dev;
+    uint8_t func;
+    uint8_t bar0_is_io;
+    uint8_t class_code;
+    uint8_t subclass;
+    uint8_t prog_if;
+    uint8_t irq_line;
+    uint32_t _reserved;
+} ShioriPciDeviceMeta;
+
 typedef struct alignas(4096) ShioriControlPage {
     uint64_t node_id;
     uint64_t notify_mask;
@@ -165,7 +187,9 @@ typedef struct alignas(4096) ShioriControlPage {
     uint64_t config_vaddr;
     uint32_t config_len;
     uint32_t _config_pad;
-    uint8_t _reserved[2920];
+    ShioriDmaRegionMeta dma;
+    ShioriPciDeviceMeta pci_dev;
+    uint8_t _reserved[2864];
 } ShioriControlPage;
 
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L

@@ -125,6 +125,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "tsundoku-bunkofs"
+version = "0.1.0"
+dependencies = [
+ "tsundoku-abi",
+]
+
+[[package]]
 name = "tsundoku-kernel"
 version = "0.1.0"
 dependencies = [
@@ -179,3 +186,6 @@ dependencies = [
 [[package]]
 name = "xtask"
 version = "0.1.0"
+dependencies = [
+ "tsundoku-bunkofs",
+]

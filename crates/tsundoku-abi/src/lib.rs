@@ -57,8 +57,14 @@ pub const USER_RECV_ARENA_BASE_VADDR: u64 = 0x0000_0000_6000_0000;
 /// Lower-half virtual address where `Hon` maps read-only `boot.satsu.toml` for `Shisho`.
 pub const USER_BOOT_CONFIG_VADDR: u64 = 0x0000_0000_3000_0000;
 
-/// Default number of initial 4 KiB owned pages mapped into each Ring 3 node's arena (128 KiB).
-pub const DEFAULT_USER_ARENA_PAGES: usize = 32;
+/// Base lower-half virtual address for physically contiguous pinned DMA buffers (`DmaCap`).
+pub const USER_DMA_BASE_VADDR: u64 = 0x0000_0000_9000_0000;
+
+/// Default number of initial 4 KiB owned pages mapped into each Ring 3 node's arena (256 KiB).
+pub const DEFAULT_USER_ARENA_PAGES: usize = 64;
+
+/// Default number of physically contiguous 4 KiB pages granted to a `DmaCap` node (128 KiB).
+pub const DEFAULT_DMA_PAGES: usize = 32;
 
 /// Maximum `PAGE_TRANSFER` slots processed per single `sys_sync` batch before TLB barrier.
 pub const MAX_TRANSFER_BATCH: usize = 64;
@@ -151,6 +157,9 @@ pub mod schema {
     pub const CONSOLE_TEXT_V1: SchemaId = SchemaId::from_name("tsundoku.console.text.v1");
     pub const FRAMEBUFFER_V1: SchemaId = SchemaId::from_name("tsundoku.gfx.framebuffer.v1");
     pub const FS_DELTA_V1: SchemaId = SchemaId::from_name("tsundoku.fs.delta.v1");
+    pub const BLK_IO_V1: SchemaId = SchemaId::from_name("tsundoku.blk.io.v1");
+    pub const FS_RPC_V1: SchemaId = SchemaId::from_name("tsundoku.fs.rpc.v1");
+    pub const PCI_BUS_V1: SchemaId = SchemaId::from_name("tsundoku.pci.bus.v1");
     pub const NET_PACKET_V1: SchemaId = SchemaId::from_name("tsundoku.net.packet.v1");
     pub const FOREIGN_SYSCALL_V1: SchemaId = SchemaId::from_name("tsundoku.compat.syscall.v1");
     pub const CONTROL_V1: SchemaId = SchemaId::from_name("tsundoku.control.v1");
@@ -856,6 +865,694 @@ bitflags! {
         const FRAMEBUFFER_MMIO = 1 << 0;
         /// Grant `IoPortCap(0x60, 0x64)` for the PS/2 i8042 controller.
         const PS2_IOPORTS = 1 << 1;
+        /// Grant `IoPortCap(0xCF8..=0xCFF)` for PCI Type 1 configuration space scanning.
+        const PCI_CONFIG = 1 << 2;
+        /// Grant discovered VirtIO-Blk PCI BAR0 + `DmaCap` (128 KiB pinned contiguous DMA buffer).
+        const VIRTIO_BLK = 1 << 3;
+        /// Grant a pinned physically contiguous `DmaCap` region (`DEFAULT_DMA_PAGES` x 4 KiB).
+        const DMA_BUFFER = 1 << 4;
+    }
+}
+
+/// Pinned physically contiguous DMA buffer descriptor exposed in [`ControlPage`].
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct DmaRegionMeta {
+    pub vaddr: u64,
+    pub paddr: u64,
+    pub size: u64,
+}
+
+impl DmaRegionMeta {
+    pub const ZEROED: Self = Self {
+        vaddr: 0,
+        paddr: 0,
+        size: 0,
+    };
+}
+
+/// 32-byte PCI device descriptor exposed in [`ControlPage`] and published over `schema::PCI_BUS_V1`.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct PciDeviceMeta {
+    pub bar0_addr: u64,
+    pub bar0_size: u64,
+    pub vendor_id: u16,
+    pub device_id: u16,
+    pub bus: u8,
+    pub dev: u8,
+    pub func: u8,
+    pub bar0_is_io: u8,
+    pub class_code: u8,
+    pub subclass: u8,
+    pub prog_if: u8,
+    pub irq_line: u8,
+    pub _reserved: u32,
+}
+
+impl PciDeviceMeta {
+    pub const BYTE_LEN: usize = 32;
+    pub const ZEROED: Self = Self {
+        bar0_addr: 0,
+        bar0_size: 0,
+        vendor_id: 0,
+        device_id: 0,
+        bus: 0,
+        dev: 0,
+        func: 0,
+        bar0_is_io: 0,
+        class_code: 0,
+        subclass: 0,
+        prog_if: 0,
+        irq_line: 0,
+        _reserved: 0,
+    };
+
+    pub fn to_bytes(&self) -> [u8; Self::BYTE_LEN] {
+        let mut out = [0u8; Self::BYTE_LEN];
+        out[0..8].copy_from_slice(&self.bar0_addr.to_le_bytes());
+        out[8..16].copy_from_slice(&self.bar0_size.to_le_bytes());
+        out[16..18].copy_from_slice(&self.vendor_id.to_le_bytes());
+        out[18..20].copy_from_slice(&self.device_id.to_le_bytes());
+        out[20] = self.bus;
+        out[21] = self.dev;
+        out[22] = self.func;
+        out[23] = self.bar0_is_io;
+        out[24] = self.class_code;
+        out[25] = self.subclass;
+        out[26] = self.prog_if;
+        out[27] = self.irq_line;
+        out[28..32].copy_from_slice(&self._reserved.to_le_bytes());
+        out
+    }
+
+    pub fn from_bytes(buf: &[u8]) -> Option<Self> {
+        if buf.len() < Self::BYTE_LEN {
+            return None;
+        }
+        let mut b8 = [0u8; 8];
+        let mut b2 = [0u8; 2];
+        let mut b4 = [0u8; 4];
+        b8.copy_from_slice(&buf[0..8]);
+        let bar0_addr = u64::from_le_bytes(b8);
+        b8.copy_from_slice(&buf[8..16]);
+        let bar0_size = u64::from_le_bytes(b8);
+        b2.copy_from_slice(&buf[16..18]);
+        let vendor_id = u16::from_le_bytes(b2);
+        b2.copy_from_slice(&buf[18..20]);
+        let device_id = u16::from_le_bytes(b2);
+        b4.copy_from_slice(&buf[28..32]);
+        Some(Self {
+            bar0_addr,
+            bar0_size,
+            vendor_id,
+            device_id,
+            bus: buf[20],
+            dev: buf[21],
+            func: buf[22],
+            bar0_is_io: buf[23],
+            class_code: buf[24],
+            subclass: buf[25],
+            prog_if: buf[26],
+            irq_line: buf[27],
+            _reserved: u32::from_le_bytes(b4),
+        })
+    }
+
+    pub fn to_msg_slot(&self, seq: u32) -> Result<MsgSlot, AbiError> {
+        MsgSlot::inline(schema::PCI_BUS_V1, seq, &self.to_bytes())
+    }
+
+    pub fn from_msg_slot(slot: &MsgSlot) -> Option<Self> {
+        if slot.schema_id != schema::PCI_BUS_V1
+            || !slot.flags.contains(MsgFlags::INLINE)
+            || (slot.len as usize) < Self::BYTE_LEN
+        {
+            return None;
+        }
+        Self::from_bytes(&slot.payload[..Self::BYTE_LEN])
+    }
+}
+
+/// Block I/O operation code for `schema::BLK_IO_V1`.
+#[repr(u16)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum BlkIoOp {
+    Read = 1,
+    Write = 2,
+    Flush = 3,
+    Identify = 4,
+}
+
+impl BlkIoOp {
+    pub const fn from_u16(raw: u16) -> Option<Self> {
+        match raw {
+            1 => Some(Self::Read),
+            2 => Some(Self::Write),
+            3 => Some(Self::Flush),
+            4 => Some(Self::Identify),
+            _ => None,
+        }
+    }
+}
+
+/// 24-byte inline block request (`Read` / `Flush` / `Identify`) over `schema::BLK_IO_V1`.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct BlkIoRequest {
+    pub req_id: u32,
+    pub op: u16,
+    pub block_count: u16,
+    pub lba: u64,
+    pub flags: u64,
+}
+
+impl BlkIoRequest {
+    pub const BYTE_LEN: usize = 24;
+
+    pub fn to_bytes(&self) -> [u8; Self::BYTE_LEN] {
+        let mut out = [0u8; Self::BYTE_LEN];
+        out[0..4].copy_from_slice(&self.req_id.to_le_bytes());
+        out[4..6].copy_from_slice(&self.op.to_le_bytes());
+        out[6..8].copy_from_slice(&self.block_count.to_le_bytes());
+        out[8..16].copy_from_slice(&self.lba.to_le_bytes());
+        out[16..24].copy_from_slice(&self.flags.to_le_bytes());
+        out
+    }
+
+    pub fn from_bytes(buf: &[u8]) -> Option<Self> {
+        if buf.len() < Self::BYTE_LEN {
+            return None;
+        }
+        let mut b4 = [0u8; 4];
+        let mut b2 = [0u8; 2];
+        let mut b8 = [0u8; 8];
+        b4.copy_from_slice(&buf[0..4]);
+        let req_id = u32::from_le_bytes(b4);
+        b2.copy_from_slice(&buf[4..6]);
+        let op = u16::from_le_bytes(b2);
+        b2.copy_from_slice(&buf[6..8]);
+        let block_count = u16::from_le_bytes(b2);
+        b8.copy_from_slice(&buf[8..16]);
+        let lba = u64::from_le_bytes(b8);
+        b8.copy_from_slice(&buf[16..24]);
+        let flags = u64::from_le_bytes(b8);
+        Some(Self {
+            req_id,
+            op,
+            block_count,
+            lba,
+            flags,
+        })
+    }
+
+    pub fn to_msg_slot(&self, seq: u32) -> Result<MsgSlot, AbiError> {
+        MsgSlot::inline(schema::BLK_IO_V1, seq, &self.to_bytes())
+    }
+
+    pub fn from_msg_slot(slot: &MsgSlot) -> Option<Self> {
+        if slot.schema_id != schema::BLK_IO_V1
+            || !slot.flags.contains(MsgFlags::INLINE)
+            || (slot.len as usize) < Self::BYTE_LEN
+        {
+            return None;
+        }
+        Self::from_bytes(&slot.payload[..Self::BYTE_LEN])
+    }
+}
+
+/// 24-byte inline block reply (`Write` / `Flush` / `Identify` / error) over `schema::BLK_IO_V1`.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct BlkIoReply {
+    pub req_id: u32,
+    pub op: u16,
+    pub status: i16,
+    pub value: u64,
+    pub block_size: u32,
+    pub _pad: u32,
+}
+
+impl BlkIoReply {
+    pub const BYTE_LEN: usize = 24;
+
+    pub fn to_bytes(&self) -> [u8; Self::BYTE_LEN] {
+        let mut out = [0u8; Self::BYTE_LEN];
+        out[0..4].copy_from_slice(&self.req_id.to_le_bytes());
+        out[4..6].copy_from_slice(&self.op.to_le_bytes());
+        out[6..8].copy_from_slice(&self.status.to_le_bytes());
+        out[8..16].copy_from_slice(&self.value.to_le_bytes());
+        out[16..20].copy_from_slice(&self.block_size.to_le_bytes());
+        out[20..24].copy_from_slice(&self._pad.to_le_bytes());
+        out
+    }
+
+    pub fn from_bytes(buf: &[u8]) -> Option<Self> {
+        if buf.len() < Self::BYTE_LEN {
+            return None;
+        }
+        let mut b4 = [0u8; 4];
+        let mut b2 = [0u8; 2];
+        let mut b8 = [0u8; 8];
+        b4.copy_from_slice(&buf[0..4]);
+        let req_id = u32::from_le_bytes(b4);
+        b2.copy_from_slice(&buf[4..6]);
+        let op = u16::from_le_bytes(b2);
+        b2.copy_from_slice(&buf[6..8]);
+        let status = i16::from_le_bytes(b2);
+        b8.copy_from_slice(&buf[8..16]);
+        let value = u64::from_le_bytes(b8);
+        b4.copy_from_slice(&buf[16..20]);
+        let block_size = u32::from_le_bytes(b4);
+        b4.copy_from_slice(&buf[20..24]);
+        let _pad = u32::from_le_bytes(b4);
+        Some(Self {
+            req_id,
+            op,
+            status,
+            value,
+            block_size,
+            _pad,
+        })
+    }
+
+    pub fn to_msg_slot(&self, seq: u32) -> Result<MsgSlot, AbiError> {
+        MsgSlot::inline(schema::BLK_IO_V1, seq, &self.to_bytes())
+    }
+
+    pub fn from_msg_slot(slot: &MsgSlot) -> Option<Self> {
+        if slot.schema_id != schema::BLK_IO_V1
+            || !slot.flags.contains(MsgFlags::INLINE)
+            || (slot.len as usize) < Self::BYTE_LEN
+        {
+            return None;
+        }
+        Self::from_bytes(&slot.payload[..Self::BYTE_LEN])
+    }
+}
+
+/// 16-byte `PageTransferDesc::inline_meta` for Zero-Copy `BLK_IO_V1` page writes and read replies.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct BlkIoPageMeta {
+    pub req_id: u32,
+    pub op: u16,
+    pub status: i16,
+    pub lba: u64,
+}
+
+impl BlkIoPageMeta {
+    pub fn to_bytes(&self) -> [u8; 16] {
+        let mut out = [0u8; 16];
+        out[0..4].copy_from_slice(&self.req_id.to_le_bytes());
+        out[4..6].copy_from_slice(&self.op.to_le_bytes());
+        out[6..8].copy_from_slice(&self.status.to_le_bytes());
+        out[8..16].copy_from_slice(&self.lba.to_le_bytes());
+        out
+    }
+
+    pub fn from_bytes(buf: &[u8; 16]) -> Self {
+        let mut b4 = [0u8; 4];
+        let mut b2 = [0u8; 2];
+        let mut b8 = [0u8; 8];
+        b4.copy_from_slice(&buf[0..4]);
+        let req_id = u32::from_le_bytes(b4);
+        b2.copy_from_slice(&buf[4..6]);
+        let op = u16::from_le_bytes(b2);
+        b2.copy_from_slice(&buf[6..8]);
+        let status = i16::from_le_bytes(b2);
+        b8.copy_from_slice(&buf[8..16]);
+        let lba = u64::from_le_bytes(b8);
+        Self {
+            req_id,
+            op,
+            status,
+            lba,
+        }
+    }
+}
+
+/// Filesystem RPC opcode for `schema::FS_RPC_V1` (`BunkoFS`).
+#[repr(u16)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum FsRpcOp {
+    Open = 1,
+    Read = 2,
+    Write = 3,
+    Stat = 4,
+    ReadDir = 5,
+    Mkdir = 6,
+    Unlink = 7,
+    Rename = 8,
+    Sync = 9,
+    MountSubtree = 10,
+}
+
+impl FsRpcOp {
+    pub const fn from_u16(raw: u16) -> Option<Self> {
+        match raw {
+            1 => Some(Self::Open),
+            2 => Some(Self::Read),
+            3 => Some(Self::Write),
+            4 => Some(Self::Stat),
+            5 => Some(Self::ReadDir),
+            6 => Some(Self::Mkdir),
+            7 => Some(Self::Unlink),
+            8 => Some(Self::Rename),
+            9 => Some(Self::Sync),
+            10 => Some(Self::MountSubtree),
+            _ => None,
+        }
+    }
+}
+
+/// 48-byte inline filesystem RPC request over `schema::FS_RPC_V1`.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct FsRpcRequest {
+    pub req_id: u32,
+    pub op: u16,
+    pub flags: u8,
+    pub path_len: u8,
+    pub arg0: u64,
+    pub arg1: u32,
+    pub path: [u8; 28],
+}
+
+impl FsRpcRequest {
+    pub const BYTE_LEN: usize = MAX_INLINE_PAYLOAD;
+    pub const FLAG_CREATE: u8 = 1 << 0;
+    pub const FLAG_TRUNCATE: u8 = 1 << 1;
+    pub const FLAG_READONLY: u8 = 1 << 2;
+
+    pub fn new_path(
+        req_id: u32,
+        op: FsRpcOp,
+        flags: u8,
+        arg0: u64,
+        arg1: u32,
+        path_str: &str,
+    ) -> Result<Self, AbiError> {
+        let bytes = path_str.as_bytes();
+        if bytes.len() > 28 {
+            return Err(AbiError::InvalidArg);
+        }
+        let mut path = [0u8; 28];
+        path[..bytes.len()].copy_from_slice(bytes);
+        Ok(Self {
+            req_id,
+            op: op as u16,
+            flags,
+            path_len: bytes.len() as u8,
+            arg0,
+            arg1,
+            path,
+        })
+    }
+
+    pub fn path_str(&self) -> Option<&str> {
+        let len = (self.path_len as usize).min(28);
+        core::str::from_utf8(&self.path[..len]).ok()
+    }
+
+    pub fn to_bytes(&self) -> [u8; Self::BYTE_LEN] {
+        let mut out = [0u8; Self::BYTE_LEN];
+        out[0..4].copy_from_slice(&self.req_id.to_le_bytes());
+        out[4..6].copy_from_slice(&self.op.to_le_bytes());
+        out[6] = self.flags;
+        out[7] = self.path_len;
+        out[8..16].copy_from_slice(&self.arg0.to_le_bytes());
+        out[16..20].copy_from_slice(&self.arg1.to_le_bytes());
+        out[20..48].copy_from_slice(&self.path);
+        out
+    }
+
+    pub fn from_bytes(buf: &[u8]) -> Option<Self> {
+        if buf.len() < Self::BYTE_LEN {
+            return None;
+        }
+        let mut b4 = [0u8; 4];
+        let mut b2 = [0u8; 2];
+        let mut b8 = [0u8; 8];
+        let mut path = [0u8; 28];
+        b4.copy_from_slice(&buf[0..4]);
+        let req_id = u32::from_le_bytes(b4);
+        b2.copy_from_slice(&buf[4..6]);
+        let op = u16::from_le_bytes(b2);
+        b8.copy_from_slice(&buf[8..16]);
+        let arg0 = u64::from_le_bytes(b8);
+        b4.copy_from_slice(&buf[16..20]);
+        let arg1 = u32::from_le_bytes(b4);
+        path.copy_from_slice(&buf[20..48]);
+        Some(Self {
+            req_id,
+            op,
+            flags: buf[6],
+            path_len: buf[7],
+            arg0,
+            arg1,
+            path,
+        })
+    }
+
+    pub fn to_msg_slot(&self, seq: u32) -> Result<MsgSlot, AbiError> {
+        MsgSlot::inline(schema::FS_RPC_V1, seq, &self.to_bytes())
+    }
+
+    pub fn from_msg_slot(slot: &MsgSlot) -> Option<Self> {
+        if slot.schema_id != schema::FS_RPC_V1
+            || !slot.flags.contains(MsgFlags::INLINE)
+            || (slot.len as usize) < Self::BYTE_LEN
+        {
+            return None;
+        }
+        Self::from_bytes(&slot.payload[..Self::BYTE_LEN])
+    }
+}
+
+/// 48-byte inline filesystem RPC reply over `schema::FS_RPC_V1`.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct FsRpcReply {
+    pub req_id: u32,
+    pub status: i32,
+    pub inode_id: u64,
+    pub size: u64,
+    pub mode_flags: u64,
+    pub extra: [u8; 16],
+}
+
+impl FsRpcReply {
+    pub const BYTE_LEN: usize = MAX_INLINE_PAYLOAD;
+
+    pub fn to_bytes(&self) -> [u8; Self::BYTE_LEN] {
+        let mut out = [0u8; Self::BYTE_LEN];
+        out[0..4].copy_from_slice(&self.req_id.to_le_bytes());
+        out[4..8].copy_from_slice(&self.status.to_le_bytes());
+        out[8..16].copy_from_slice(&self.inode_id.to_le_bytes());
+        out[16..24].copy_from_slice(&self.size.to_le_bytes());
+        out[24..32].copy_from_slice(&self.mode_flags.to_le_bytes());
+        out[32..48].copy_from_slice(&self.extra);
+        out
+    }
+
+    pub fn from_bytes(buf: &[u8]) -> Option<Self> {
+        if buf.len() < Self::BYTE_LEN {
+            return None;
+        }
+        let mut b4 = [0u8; 4];
+        let mut b8 = [0u8; 8];
+        let mut extra = [0u8; 16];
+        b4.copy_from_slice(&buf[0..4]);
+        let req_id = u32::from_le_bytes(b4);
+        b4.copy_from_slice(&buf[4..8]);
+        let status = i32::from_le_bytes(b4);
+        b8.copy_from_slice(&buf[8..16]);
+        let inode_id = u64::from_le_bytes(b8);
+        b8.copy_from_slice(&buf[16..24]);
+        let size = u64::from_le_bytes(b8);
+        b8.copy_from_slice(&buf[24..32]);
+        let mode_flags = u64::from_le_bytes(b8);
+        extra.copy_from_slice(&buf[32..48]);
+        Some(Self {
+            req_id,
+            status,
+            inode_id,
+            size,
+            mode_flags,
+            extra,
+        })
+    }
+
+    pub fn to_msg_slot(&self, seq: u32) -> Result<MsgSlot, AbiError> {
+        MsgSlot::inline(schema::FS_RPC_V1, seq, &self.to_bytes())
+    }
+
+    pub fn from_msg_slot(slot: &MsgSlot) -> Option<Self> {
+        if slot.schema_id != schema::FS_RPC_V1
+            || !slot.flags.contains(MsgFlags::INLINE)
+            || (slot.len as usize) < Self::BYTE_LEN
+        {
+            return None;
+        }
+        Self::from_bytes(&slot.payload[..Self::BYTE_LEN])
+    }
+}
+
+/// 16-byte `PageTransferDesc::inline_meta` for Zero-Copy `FS_RPC_V1` file writes and read replies.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct FsRpcPageMeta {
+    pub req_id: u32,
+    pub op: u16,
+    pub status: i16,
+    pub inode_id: u32,
+    pub byte_len: u32,
+}
+
+impl FsRpcPageMeta {
+    pub fn to_bytes(&self) -> [u8; 16] {
+        let mut out = [0u8; 16];
+        out[0..4].copy_from_slice(&self.req_id.to_le_bytes());
+        out[4..6].copy_from_slice(&self.op.to_le_bytes());
+        out[6..8].copy_from_slice(&self.status.to_le_bytes());
+        out[8..12].copy_from_slice(&self.inode_id.to_le_bytes());
+        out[12..16].copy_from_slice(&self.byte_len.to_le_bytes());
+        out
+    }
+
+    pub fn from_bytes(buf: &[u8; 16]) -> Self {
+        let mut b4 = [0u8; 4];
+        let mut b2 = [0u8; 2];
+        b4.copy_from_slice(&buf[0..4]);
+        let req_id = u32::from_le_bytes(b4);
+        b2.copy_from_slice(&buf[4..6]);
+        let op = u16::from_le_bytes(b2);
+        b2.copy_from_slice(&buf[6..8]);
+        let status = i16::from_le_bytes(b2);
+        b4.copy_from_slice(&buf[8..12]);
+        let inode_id = u32::from_le_bytes(b4);
+        b4.copy_from_slice(&buf[12..16]);
+        let byte_len = u32::from_le_bytes(b4);
+        Self {
+            req_id,
+            op,
+            status,
+            inode_id,
+            byte_len,
+        }
+    }
+}
+
+/// Change notification event kind emitted over `schema::FS_DELTA_V1`.
+#[repr(u16)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum FsDeltaKind {
+    Created = 1,
+    Modified = 2,
+    Deleted = 3,
+    Renamed = 4,
+}
+
+impl FsDeltaKind {
+    pub const fn from_u16(raw: u16) -> Option<Self> {
+        match raw {
+            1 => Some(Self::Created),
+            2 => Some(Self::Modified),
+            3 => Some(Self::Deleted),
+            4 => Some(Self::Renamed),
+            _ => None,
+        }
+    }
+}
+
+/// 48-byte inline filesystem change notification emitted by `BunkoFS` over `schema::FS_DELTA_V1`.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct FsDeltaEvent {
+    pub kind: u16,
+    pub name_len: u16,
+    pub flags: u32,
+    pub inode_id: u64,
+    pub size: u64,
+    pub name: [u8; 24],
+}
+
+impl FsDeltaEvent {
+    pub const BYTE_LEN: usize = MAX_INLINE_PAYLOAD;
+
+    pub fn new(kind: FsDeltaKind, inode_id: u64, size: u64, name_str: &str) -> Self {
+        let bytes = name_str.as_bytes();
+        let take = bytes.len().min(24);
+        let mut name = [0u8; 24];
+        name[..take].copy_from_slice(&bytes[..take]);
+        Self {
+            kind: kind as u16,
+            name_len: take as u16,
+            flags: 0,
+            inode_id,
+            size,
+            name,
+        }
+    }
+
+    pub fn name_str(&self) -> Option<&str> {
+        let len = (self.name_len as usize).min(24);
+        core::str::from_utf8(&self.name[..len]).ok()
+    }
+
+    pub fn to_bytes(&self) -> [u8; Self::BYTE_LEN] {
+        let mut out = [0u8; Self::BYTE_LEN];
+        out[0..2].copy_from_slice(&self.kind.to_le_bytes());
+        out[2..4].copy_from_slice(&self.name_len.to_le_bytes());
+        out[4..8].copy_from_slice(&self.flags.to_le_bytes());
+        out[8..16].copy_from_slice(&self.inode_id.to_le_bytes());
+        out[16..24].copy_from_slice(&self.size.to_le_bytes());
+        out[24..48].copy_from_slice(&self.name);
+        out
+    }
+
+    pub fn from_bytes(buf: &[u8]) -> Option<Self> {
+        if buf.len() < Self::BYTE_LEN {
+            return None;
+        }
+        let mut b2 = [0u8; 2];
+        let mut b4 = [0u8; 4];
+        let mut b8 = [0u8; 8];
+        let mut name = [0u8; 24];
+        b2.copy_from_slice(&buf[0..2]);
+        let kind = u16::from_le_bytes(b2);
+        b2.copy_from_slice(&buf[2..4]);
+        let name_len = u16::from_le_bytes(b2);
+        b4.copy_from_slice(&buf[4..8]);
+        let flags = u32::from_le_bytes(b4);
+        b8.copy_from_slice(&buf[8..16]);
+        let inode_id = u64::from_le_bytes(b8);
+        b8.copy_from_slice(&buf[16..24]);
+        let size = u64::from_le_bytes(b8);
+        name.copy_from_slice(&buf[24..48]);
+        Some(Self {
+            kind,
+            name_len,
+            flags,
+            inode_id,
+            size,
+            name,
+        })
+    }
+
+    pub fn to_msg_slot(&self, seq: u32) -> Result<MsgSlot, AbiError> {
+        MsgSlot::inline(schema::FS_DELTA_V1, seq, &self.to_bytes())
+    }
+
+    pub fn from_msg_slot(slot: &MsgSlot) -> Option<Self> {
+        if slot.schema_id != schema::FS_DELTA_V1
+            || !slot.flags.contains(MsgFlags::INLINE)
+            || (slot.len as usize) < Self::BYTE_LEN
+        {
+            return None;
+        }
+        Self::from_bytes(&slot.payload[..Self::BYTE_LEN])
     }
 }
 
@@ -1110,13 +1807,17 @@ pub struct ControlPage {
     pub config_vaddr: u64,
     pub config_len: u32,
     pub _config_pad: u32,
+    pub dma: DmaRegionMeta,
+    pub pci_dev: PciDeviceMeta,
     pub _reserved: [u8; PAGE_SIZE
         - 24
         - MAX_BOUND_PORTS * size_of::<PortId>()
         - MAX_BOUND_PORTS * size_of::<u64>()
         - MAX_BOUND_PORTS
         - size_of::<FramebufferMeta>()
-        - 32],
+        - 32
+        - size_of::<DmaRegionMeta>()
+        - size_of::<PciDeviceMeta>()],
 }
 
 impl ControlPage {
@@ -1139,13 +1840,17 @@ impl ControlPage {
             config_vaddr: 0,
             config_len: 0,
             _config_pad: 0,
+            dma: DmaRegionMeta::ZEROED,
+            pci_dev: PciDeviceMeta::ZEROED,
             _reserved: [0u8; PAGE_SIZE
                 - 24
                 - MAX_BOUND_PORTS * size_of::<PortId>()
                 - MAX_BOUND_PORTS * size_of::<u64>()
                 - MAX_BOUND_PORTS
                 - size_of::<FramebufferMeta>()
-                - 32],
+                - 32
+                - size_of::<DmaRegionMeta>()
+                - size_of::<PciDeviceMeta>()],
         }
     }
 }
@@ -1162,6 +1867,15 @@ const _: () = {
     assert!(size_of::<RingMeta>() == CACHE_LINE_SIZE);
     assert!(size_of::<RingHeader>() == 3 * CACHE_LINE_SIZE);
     assert!(size_of::<FramebufferMeta>() == 32);
+    assert!(size_of::<DmaRegionMeta>() == 24);
+    assert!(size_of::<PciDeviceMeta>() == PciDeviceMeta::BYTE_LEN);
+    assert!(size_of::<BlkIoRequest>() == BlkIoRequest::BYTE_LEN);
+    assert!(size_of::<BlkIoReply>() == BlkIoReply::BYTE_LEN);
+    assert!(size_of::<BlkIoPageMeta>() == 16);
+    assert!(size_of::<FsRpcRequest>() == FsRpcRequest::BYTE_LEN);
+    assert!(size_of::<FsRpcReply>() == FsRpcReply::BYTE_LEN);
+    assert!(size_of::<FsRpcPageMeta>() == 16);
+    assert!(size_of::<FsDeltaEvent>() == FsDeltaEvent::BYTE_LEN);
     assert!(size_of::<BannerFrameMeta>() == 16);
     assert!(size_of::<ShishoControlCmd>() == MAX_INLINE_PAYLOAD);
     assert!(size_of::<ShishoControlReply>() == 24);
@@ -1281,9 +1995,106 @@ mod tests {
     fn schema_ids_are_distinct_and_deterministic() {
         assert_ne!(schema::KEY_EVENT_V1, schema::CONSOLE_TEXT_V1);
         assert_ne!(schema::FRAMEBUFFER_V1, schema::NET_PACKET_V1);
+        assert_ne!(schema::BLK_IO_V1, schema::FS_RPC_V1);
+        assert_ne!(schema::FS_RPC_V1, schema::FS_DELTA_V1);
+        assert_ne!(schema::PCI_BUS_V1, schema::CONTROL_V1);
         assert_eq!(
             schema::KEY_EVENT_V1,
             SchemaId::from_name("tsundoku.input.key.v1")
         );
+    }
+
+    #[test]
+    fn m5_storage_and_pci_payloads_roundtrip() {
+        let pci = PciDeviceMeta {
+            bar0_addr: 0xC000,
+            bar0_size: 64,
+            vendor_id: 0x1AF4,
+            device_id: 0x1001,
+            bus: 0,
+            dev: 4,
+            func: 0,
+            bar0_is_io: 1,
+            class_code: 0x01,
+            subclass: 0x00,
+            prog_if: 0x00,
+            irq_line: 11,
+            _reserved: 0,
+        };
+        let pci_slot = pci.to_msg_slot(1).unwrap();
+        assert_eq!(PciDeviceMeta::from_msg_slot(&pci_slot), Some(pci));
+
+        let blk_req = BlkIoRequest {
+            req_id: 7,
+            op: BlkIoOp::Read as u16,
+            block_count: 16,
+            lba: 42,
+            flags: 0,
+        };
+        assert_eq!(
+            BlkIoRequest::from_msg_slot(&blk_req.to_msg_slot(2).unwrap()),
+            Some(blk_req)
+        );
+
+        let blk_rep = BlkIoReply {
+            req_id: 7,
+            op: BlkIoOp::Identify as u16,
+            status: 0,
+            value: 4096,
+            block_size: 4096,
+            _pad: 0,
+        };
+        assert_eq!(
+            BlkIoReply::from_msg_slot(&blk_rep.to_msg_slot(3).unwrap()),
+            Some(blk_rep)
+        );
+
+        let blk_meta = BlkIoPageMeta {
+            req_id: 9,
+            op: BlkIoOp::Write as u16,
+            status: 0,
+            lba: 1024,
+        };
+        assert_eq!(BlkIoPageMeta::from_bytes(&blk_meta.to_bytes()), blk_meta);
+
+        let fs_req = FsRpcRequest::new_path(
+            11,
+            FsRpcOp::Open,
+            FsRpcRequest::FLAG_CREATE,
+            0,
+            0,
+            "bench256k.bin",
+        )
+        .unwrap();
+        let fs_dec = FsRpcRequest::from_msg_slot(&fs_req.to_msg_slot(4).unwrap()).unwrap();
+        assert_eq!(fs_dec, fs_req);
+        assert_eq!(fs_dec.path_str(), Some("bench256k.bin"));
+
+        let fs_rep = FsRpcReply {
+            req_id: 11,
+            status: 0,
+            inode_id: 5,
+            size: 262_144,
+            mode_flags: 1,
+            extra: [0; 16],
+        };
+        assert_eq!(
+            FsRpcReply::from_msg_slot(&fs_rep.to_msg_slot(5).unwrap()),
+            Some(fs_rep)
+        );
+
+        let fs_meta = FsRpcPageMeta {
+            req_id: 12,
+            op: FsRpcOp::Write as u16,
+            status: 0,
+            inode_id: 5,
+            byte_len: 262_144,
+        };
+        assert_eq!(FsRpcPageMeta::from_bytes(&fs_meta.to_bytes()), fs_meta);
+
+        let delta = FsDeltaEvent::new(FsDeltaKind::Created, 5, 262_144, "bench256k.bin");
+        let delta_dec = FsDeltaEvent::from_msg_slot(&delta.to_msg_slot(6).unwrap()).unwrap();
+        assert_eq!(delta_dec, delta);
+        assert_eq!(delta_dec.name_str(), Some("bench256k.bin"));
     }
 }

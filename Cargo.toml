@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/tsundoku-abi",
     "crates/tsundoku-satsu",
+    "crates/tsundoku-bunkofs",
     "crates/tsundoku-node",
     "crates/tsundoku-kernel",
     "nodes/shisho",
@@ -17,6 +18,7 @@ members = [
 default-members = [
     "crates/tsundoku-abi",
     "crates/tsundoku-satsu",
+    "crates/tsundoku-bunkofs",
     "crates/tsundoku-node",
     "xtask",
 ]
@@ -35,4 +37,5 @@ spin = { version = "0.12.3", default-features = false, features = ["mutex", "spi
 x86_64 = { version = "0.15.5", default-features = false, features = ["instructions", "abi_x86_interrupt"] }
 tsundoku-abi = { path = "crates/tsundoku-abi" }
 tsundoku-satsu = { path = "crates/tsundoku-satsu" }
+tsundoku-bunkofs = { path = "crates/tsundoku-bunkofs" }
 tsundoku-node = { path = "crates/tsundoku-node" }
