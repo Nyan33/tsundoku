@@ -14,12 +14,18 @@ const TARGET_TRIPLE: &str = "x86_64-unknown-none";
 const QEMU_TEST_TIMEOUT: Duration = Duration::from_secs(30);
 const QEMU_EXIT_SUCCESS_CODE: i32 = 33; // (0x10 << 1) | 1
 
+const CORE_NODES: &[&str] = &["kbd-ps2", "router-demo", "fb-console"];
+const TEST_NODES: &[&str] = &["kbd-ps2", "router-demo", "fb-console", "fault-probe"];
+
 const REQUIRED_TEST_MARKERS: &[&str] = &[
     "[TEST] PASS: pmm",
     "[TEST] PASS: vmm",
     "[TEST] PASS: idt_bp",
     "[TEST] PASS: heap_alloc",
     "[TEST] PASS: apic_timer",
+    "[TEST] PASS: m2_sys_sync_timeout",
+    "[TEST] PASS: m2_ioport_isolation",
+    "[TEST] PASS: m2_ring3_pipeline",
     "[TEST] ALL PASSED",
 ];
 
@@ -34,6 +40,7 @@ fn main() -> ExitCode {
     match cmd.as_str() {
         "check-env" => cmd_check_env(&rest),
         "build-kernel" => cmd_build_kernel(&rest),
+        "build-nodes" => cmd_build_nodes(&rest),
         "run" => cmd_run(&rest),
         "test" => cmd_test(&rest),
         "-h" | "--help" | "help" => {
@@ -54,8 +61,9 @@ fn print_usage() {
          Usage:\n\
          \tcargo xtask check-env [--require-qemu]                Verify Rust toolchain, target, and QEMU/OVMF\n\
          \tcargo xtask build-kernel [--release] [--features ...] Build tsundoku-kernel ELF64 for {TARGET_TRIPLE}\n\
-         \tcargo xtask run [--release]                           Boot tsundoku-kernel in QEMU with UEFI/Limine\n\
-         \tcargo xtask test [--release]                          Run headless QEMU Ring 0 self-test oracle"
+         \tcargo xtask build-nodes [--release]                   Build Ring 3 Patchbay node ELF64 binaries\n\
+         \tcargo xtask run [--release]                           Boot Hon + Ring 3 nodes in QEMU (UEFI/Limine)\n\
+         \tcargo xtask test [--release]                          Run headless QEMU M1+M2 self-test oracle"
     );
 }
 
@@ -213,6 +221,23 @@ fn cmd_build_kernel(args: &[String]) -> ExitCode {
     }
 }
 
+fn cmd_build_nodes(args: &[String]) -> ExitCode {
+    let release = args.iter().any(|a| a == "--release");
+    match build_user_nodes(TEST_NODES, release) {
+        Ok(nodes) => {
+            for (name, path) in nodes {
+                let size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                println!("[OK] Built Ring 3 node '{name}': {} ({size} bytes)", path.display());
+            }
+            ExitCode::SUCCESS
+        }
+        Err(msg) => {
+            eprintln!("[FAIL] {msg}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn build_kernel(opts: &BuildKernelOptions) -> Result<PathBuf, String> {
     let root = workspace_root();
 
@@ -260,6 +285,53 @@ fn build_kernel(opts: &BuildKernelOptions) -> Result<PathBuf, String> {
     Ok(kernel_path)
 }
 
+fn build_user_nodes<'a>(
+    names: &'a [&'a str],
+    release: bool,
+) -> Result<Vec<(&'a str, PathBuf)>, String> {
+    let root = workspace_root();
+
+    let mut cmd = Command::new("cargo");
+    cmd.current_dir(&root)
+        .arg("build")
+        .arg("--target")
+        .arg(TARGET_TRIPLE)
+        .arg("-Z")
+        .arg("build-std=core,compiler_builtins")
+        .arg("-Z")
+        .arg("build-std-features=compiler-builtins-mem");
+
+    for name in names {
+        cmd.arg("-p").arg(name);
+    }
+
+    if release {
+        cmd.arg("--release");
+    }
+
+    // Lower-half Ring 3 executables (0x400000): small code model + static relocation.
+    cmd.env("RUSTFLAGS", "-C relocation-model=static");
+
+    let status = cmd
+        .status()
+        .map_err(|e| format!("Failed to execute cargo build for userspace nodes: {e}"))?;
+
+    if !status.success() {
+        return Err("cargo build for Ring 3 userspace nodes failed".to_string());
+    }
+
+    let profile = if release { "release" } else { "debug" };
+    let out_dir = root.join("target").join(TARGET_TRIPLE).join(profile);
+
+    let mut built = Vec::with_capacity(names.len());
+    for &name in names {
+        let path = out_dir.join(name);
+        verify_elf64_x86_64(&path)?;
+        built.push((name, path));
+    }
+    Ok(built)
+}
+
 fn cmd_run(args: &[String]) -> ExitCode {
     let release = args.iter().any(|a| a == "--release");
     let root = workspace_root();
@@ -275,6 +347,14 @@ fn cmd_run(args: &[String]) -> ExitCode {
         }
     };
 
+    let nodes = match build_user_nodes(CORE_NODES, release) {
+        Ok(n) => n,
+        Err(msg) => {
+            eprintln!("[FAIL] {msg}");
+            return ExitCode::FAILURE;
+        }
+    };
+
     let limine_efi = match limine_fetch::ensure_limine_uefi(&root) {
         Ok(p) => p,
         Err(msg) => {
@@ -283,7 +363,7 @@ fn cmd_run(args: &[String]) -> ExitCode {
         }
     };
 
-    let esp_dir = match esp::stage_esp(&root, &kernel_path, &limine_efi) {
+    let esp_dir = match esp::stage_esp(&root, &kernel_path, &limine_efi, &nodes) {
         Ok(p) => p,
         Err(msg) => {
             eprintln!("[FAIL] {msg}");
@@ -315,6 +395,14 @@ fn cmd_test(args: &[String]) -> ExitCode {
         }
     };
 
+    let nodes = match build_user_nodes(TEST_NODES, release) {
+        Ok(n) => n,
+        Err(msg) => {
+            eprintln!("[FAIL] {msg}");
+            return ExitCode::FAILURE;
+        }
+    };
+
     let limine_efi = match limine_fetch::ensure_limine_uefi(&root) {
         Ok(p) => p,
         Err(msg) => {
@@ -323,7 +411,7 @@ fn cmd_test(args: &[String]) -> ExitCode {
         }
     };
 
-    let esp_dir = match esp::stage_esp(&root, &kernel_path, &limine_efi) {
+    let esp_dir = match esp::stage_esp(&root, &kernel_path, &limine_efi, &nodes) {
         Ok(p) => p,
         Err(msg) => {
             eprintln!("[FAIL] {msg}");
@@ -331,7 +419,7 @@ fn cmd_test(args: &[String]) -> ExitCode {
         }
     };
 
-    println!("[INFO] Running headless QEMU self-test oracle (timeout 30s)...");
+    println!("[INFO] Running headless QEMU M1+M2 self-test oracle (timeout 30s)...");
     let outcome = match run_qemu(&root, &esp_dir, QemuMode::Test, QEMU_TEST_TIMEOUT) {
         Ok(o) => o,
         Err(msg) => {
@@ -348,11 +436,17 @@ fn cmd_test(args: &[String]) -> ExitCode {
     println!("-------------------------------");
 
     if !outcome.stderr_output.trim().is_empty() {
-        eprintln!("--- QEMU stderr ---\n{}\n-------------------", outcome.stderr_output);
+        eprintln!(
+            "--- QEMU stderr ---\n{}\n-------------------",
+            outcome.stderr_output
+        );
     }
 
     if outcome.timed_out {
-        eprintln!("[FAIL] QEMU self-test timed out after {}s", QEMU_TEST_TIMEOUT.as_secs());
+        eprintln!(
+            "[FAIL] QEMU self-test timed out after {}s",
+            QEMU_TEST_TIMEOUT.as_secs()
+        );
         return ExitCode::FAILURE;
     }
 
@@ -375,7 +469,7 @@ fn cmd_test(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    println!("[OK] QEMU oracle verified all M1 Ring 0 self-tests!");
+    println!("[OK] QEMU oracle verified all M1+M2 Ring 0 & Ring 3 self-tests!");
     ExitCode::SUCCESS
 }
 

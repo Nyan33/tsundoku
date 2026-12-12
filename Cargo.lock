@@ -21,6 +21,27 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "413d67b29ef1021b4d60f4aa1e925ca031751e213832b4b1d588fae623c05c60"
 
 [[package]]
+name = "fault-probe"
+version = "0.1.0"
+dependencies = [
+ "tsundoku-node",
+]
+
+[[package]]
+name = "fb-console"
+version = "0.1.0"
+dependencies = [
+ "tsundoku-node",
+]
+
+[[package]]
+name = "kbd-ps2"
+version = "0.1.0"
+dependencies = [
+ "tsundoku-node",
+]
+
+[[package]]
 name = "limine"
 version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -45,6 +66,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "224399e74b87b5f3557511d98dff8b14089b3dadafcab6bb93eab67d3aace965"
 dependencies = [
  "scopeguard",
+]
+
+[[package]]
+name = "router-demo"
+version = "0.1.0"
+dependencies = [
+ "tsundoku-node",
 ]
 
 [[package]]

@@ -1,0 +1,10 @@
+[package]
+name = "fault-probe"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Test node verifying Ring 3 I/O port isolation (#GP trap)"
+
+[dependencies]
+tsundoku-node.workspace = true

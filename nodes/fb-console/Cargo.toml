@@ -1,0 +1,10 @@
+[package]
+name = "fb-console"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Ring 3 linear framebuffer console node for Tsundoku OS"
+
+[dependencies]
+tsundoku-node.workspace = true

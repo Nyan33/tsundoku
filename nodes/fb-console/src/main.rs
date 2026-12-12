@@ -1,0 +1,228 @@
+#![no_std]
+#![no_main]
+
+//! Ring 3 linear framebuffer console node (`fb-console`).
+//!
+//! Receives `CONSOLE_TEXT_V1` chunks on slot 0 and renders them into the
+//! Limine LFB mapped via `MmioCap` (`ControlPage.fb`) with an 8x16 bitmap font,
+//! cursor, and vertical scrolling.
+
+mod font;
+
+use core::panic::PanicInfo;
+
+use tsundoku_node::{
+    ConsoleTextChunk, ControlPage, ControlPageClient, FramebufferMeta, NodeLoop, WaitMask,
+    sys_debug_log,
+};
+
+const CELL_W: u32 = 8;
+const CELL_H: u32 = 16;
+const MARGIN_X: u32 = 16;
+const MARGIN_Y: u32 = 16;
+
+// Tsundoku palette: Ai-iro indigo background, Washi warm text, Ao-shingo cursor.
+const BG_COLOR: u32 = 0x001E_2D40;
+const FG_COLOR: u32 = 0x00F2_ECE1;
+const CURSOR_COLOR: u32 = 0x0000_A59B;
+
+struct FbConsole {
+    fb: Option<FramebufferMeta>,
+    col: u32,
+    row: u32,
+    cols: u32,
+    rows: u32,
+    line_buf: [u8; 64],
+    line_len: usize,
+}
+
+impl FbConsole {
+    fn new(fb: Option<FramebufferMeta>) -> Self {
+        let (cols, rows) = if let Some(m) = fb {
+            let usable_w = m.width.saturating_sub(MARGIN_X * 2);
+            let usable_h = m.height.saturating_sub(MARGIN_Y * 2);
+            ((usable_w / CELL_W).max(1), (usable_h / CELL_H).max(1))
+        } else {
+            (80, 25)
+        };
+
+        let mut console = Self {
+            fb,
+            col: 0,
+            row: 0,
+            cols,
+            rows,
+            line_buf: [0u8; 64],
+            line_len: 0,
+        };
+        console.clear();
+        console.draw_cursor(true);
+        console
+    }
+
+    #[inline]
+    fn put_pixel(&self, x: u32, y: u32, color: u32) {
+        let Some(fb) = self.fb else {
+            return;
+        };
+        if x >= fb.width || y >= fb.height || fb.bpp != 32 {
+            return;
+        }
+        let byte_off = (y as usize) * (fb.pitch as usize) + (x as usize) * 4;
+        if byte_off + 4 > fb.size as usize {
+            return;
+        }
+        let ptr = (fb.vaddr as usize + byte_off) as *mut u32;
+        // SAFETY: Bounds checked against `fb.size` inside our Ring 3 mapped `MmioCap`.
+        unsafe {
+            ptr.write_volatile(color);
+        }
+    }
+
+    fn clear(&mut self) {
+        if let Some(fb) = self.fb
+            && fb.bpp == 32
+        {
+            for y in 0..fb.height {
+                let row_ptr = (fb.vaddr as usize + (y as usize) * (fb.pitch as usize)) as *mut u32;
+                for x in 0..fb.width as usize {
+                    // SAFETY: Within mapped framebuffer row.
+                    unsafe {
+                        row_ptr.add(x).write_volatile(BG_COLOR);
+                    }
+                }
+            }
+        }
+        self.col = 0;
+        self.row = 0;
+    }
+
+    fn draw_glyph(&self, col: u32, row: u32, ch: u8, fg: u32, bg: u32) {
+        let bitmap = font::glyph_8x8(ch);
+        let px_x = MARGIN_X + col * CELL_W;
+        let px_y = MARGIN_Y + row * CELL_H;
+        for (gy, &bits) in bitmap.iter().enumerate() {
+            let y0 = px_y + (gy as u32) * 2;
+            for gx in 0..8u32 {
+                let color = if (bits & (0x80 >> gx)) != 0 { fg } else { bg };
+                self.put_pixel(px_x + gx, y0, color);
+                self.put_pixel(px_x + gx, y0 + 1, color);
+            }
+        }
+    }
+
+    fn draw_cursor(&self, visible: bool) {
+        let color = if visible { CURSOR_COLOR } else { BG_COLOR };
+        let px_x = MARGIN_X + self.col * CELL_W;
+        let px_y = MARGIN_Y + self.row * CELL_H + (CELL_H - 3);
+        for dy in 0..3u32 {
+            for dx in 0..CELL_W {
+                self.put_pixel(px_x + dx, px_y + dy, color);
+            }
+        }
+    }
+
+    fn scroll_up(&mut self) {
+        if let Some(fb) = self.fb
+            && fb.bpp == 32
+        {
+            let top_y = MARGIN_Y as usize;
+            let scroll_lines = ((self.rows - 1) * CELL_H) as usize;
+            let row_bytes = (self.cols * CELL_W * 4) as usize;
+            let pitch = fb.pitch as usize;
+            let margin_bytes = (MARGIN_X * 4) as usize;
+
+            for y in 0..scroll_lines {
+                let dst = (fb.vaddr as usize) + (top_y + y) * pitch + margin_bytes;
+                let src = (fb.vaddr as usize) + (top_y + y + CELL_H as usize) * pitch + margin_bytes;
+                // SAFETY: Non-overlapping rows inside mapped framebuffer region.
+                unsafe {
+                    core::ptr::copy(src as *const u8, dst as *mut u8, row_bytes);
+                }
+            }
+            for col in 0..self.cols {
+                self.draw_glyph(col, self.rows - 1, b' ', FG_COLOR, BG_COLOR);
+            }
+        }
+        self.row = self.rows - 1;
+    }
+
+    fn newline(&mut self) {
+        if self.line_len > 0 {
+            let line = &self.line_buf[..self.line_len];
+            if line == b"[ok] tsundoku" || line == b"> tsundoku" || line == b"tsundoku" {
+                sys_debug_log("M2_FB_RENDERED:tsundoku");
+            }
+            self.line_len = 0;
+        }
+        self.col = 0;
+        self.row += 1;
+        if self.row >= self.rows {
+            self.scroll_up();
+        }
+    }
+
+    fn write_bytes(&mut self, data: &[u8]) {
+        self.draw_cursor(false);
+        for &b in data {
+            match b {
+                b'\n' => self.newline(),
+                b'\x08' => {
+                    if self.col > 0 {
+                        self.col -= 1;
+                        self.draw_glyph(self.col, self.row, b' ', FG_COLOR, BG_COLOR);
+                    }
+                    if self.line_len > 0 {
+                        self.line_len -= 1;
+                    }
+                }
+                0x20..=0x7E => {
+                    if self.line_len < self.line_buf.len() {
+                        self.line_buf[self.line_len] = b;
+                        self.line_len += 1;
+                    }
+                    self.draw_glyph(self.col, self.row, b, FG_COLOR, BG_COLOR);
+                    self.col += 1;
+                    if self.col >= self.cols {
+                        self.newline();
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.draw_cursor(true);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn _start(cp_ptr: *const ControlPage) -> ! {
+    let client = unsafe { ControlPageClient::from_raw(cp_ptr) }.expect("valid ControlPage");
+    let mut text_in = client.open_reader(0).expect("ConsoleText input on slot 0");
+    let mut console = FbConsole::new(client.framebuffer());
+
+    sys_debug_log("fb-console ready");
+
+    let wait_mask = WaitMask::bit(0).unwrap();
+    let node_loop = NodeLoop::new(64);
+
+    loop {
+        while let Ok(slot) = text_in.try_pop() {
+            if let Some(chunk) = ConsoleTextChunk::from_msg_slot(&slot) {
+                if (chunk.flags & ConsoleTextChunk::FLAG_CLEAR) != 0 {
+                    console.clear();
+                }
+                console.write_bytes(chunk.as_bytes());
+            }
+        }
+
+        let _ = node_loop.wait_or_poll(&client, wait_mask, u64::MAX, || text_in.available() > 0);
+    }
+}
+
+#[panic_handler]
+fn panic(_info: &PanicInfo) -> ! {
+    sys_debug_log("fb-console panic");
+    loop {
+        core::hint::spin_loop();
+    }
+}

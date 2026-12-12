@@ -1,0 +1,10 @@
+[package]
+name = "kbd-ps2"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Ring 3 PS/2 keyboard driver node for Tsundoku OS"
+
+[dependencies]
+tsundoku-node.workspace = true

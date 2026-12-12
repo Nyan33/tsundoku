@@ -31,9 +31,16 @@ tsundoku/
 │   └── DEV_SETUP.md           # Environment setup, toolchain, and QEMU/OVMF verification
 ├── crates/
 │   ├── tsundoku-abi/          # Shiori: #![no_std] ABI contracts (MsgSlot, RingHeader, SchemaId)
-│   ├── tsundoku-node/         # Shiori: #![no_std] userspace runtime & sys_sync wrapper
-│   └── tsundoku-kernel/       # Hon: minimal 64-bit Ring 0 kernel for Limine (x86_64-unknown-none)
-└── xtask/                     # Build automation, check-env, and QEMU oracle runner
+│   ├── tsundoku-node/         # Shiori: #![no_std] userspace runtime, SPSC rings & sys_sync wrapper
+│   └── tsundoku-kernel/       # Hon: 64-bit Ring 0 kernel for Limine (x86_64-unknown-none)
+├── include/
+│   └── shiori.h               # C11 binary ABI header for polyglot C/C++/Zig userspace nodes
+├── nodes/
+│   ├── kbd-ps2/               # Ring 3 PS/2 keyboard driver (IoPortCap 0x60/0x64 + IrqCap 1)
+│   ├── router-demo/           # Ring 3 KeyEvent -> ConsoleText router
+│   ├── fb-console/            # Ring 3 linear framebuffer console (8x16 bitmap font)
+│   └── fault-probe/           # Ring 3 isolation test probe (unauthorized I/O port #GP check)
+└── xtask/                     # Build automation, check-env, node builds, and QEMU oracle runner
 ```
 
 ---
@@ -57,7 +64,7 @@ See [docs/ROADMAP.md](docs/ROADMAP.md) for concrete technical checklists and QEM
 | :--- | :--- | :--- |
 | **M0** | Foundation *(✅)* | Git repo, specs, Cargo workspace, `tsundoku-abi` (`Shiori`) unit tests, ELF64 `Hon` kernel stub under Limine. |
 | **M1** | QEMU Oracle & Early 64-bit Ring 0 *(✅)* | UEFI/Limine boot in QEMU, COM1 serial logs, GDT/IDT/TSS, APIC, PMM (`FrameMeta`), VMM (4-level paging + HHDM), `isa-debug-exit`. |
-| **M2** | `Shiori` Rings & Ring 3 Prototype | `SYSCALL`/`SYSRET`, scheduler, `ControlPage`, `PortRing`, `sys_sync`, 3-node loop (`kbd-ps2` → `router-demo` → `fb-console`). |
+| **M2** | `Shiori` Rings & Ring 3 Prototype *(✅)* | `SYSCALL`/`SYSRET`, scheduler, `ControlPage`, `PortRing`, `sys_sync`, 3-node loop (`kbd-ps2` → `router-demo` → `fb-console`), `shiori.h`. |
 | **M3** | MMU Move Semantics (Zero-Copy) | `PAGE_TRANSFER`, batching, `PCID`/`INVPCID`, cross-node page transfer test + fail-fast `#PF` on sender use-after-move. |
 | **M4** | Librarian `Shisho` & `Kagami` | Graph supervisor `Shisho`, `*.satsu.toml` profiles, 5-phase live hot-swap, `Kagami` wiretap/tee & replay node. |
 | **M5** | Storage & 64-bit `BunkoFS` | PCI, `blk-virtio` / `blk-ram`, 64-bit `BunkoFS` (4 KiB blocks, extents, capability subtrees, `FsDelta` stream), `mkfs-bunko`. |
@@ -68,21 +75,22 @@ See [docs/ROADMAP.md](docs/ROADMAP.md) for concrete technical checklists and QEM
 
 ---
 
-## Quick Start (Current Stage: M1)
+## Quick Start (Current Stage: M2)
 
 ```powershell
 # Verify installed toolchain (Rust nightly, x86_64-unknown-none, QEMU/OVMF)
 cargo xtask check-env --require-qemu
 
-# Run host unit tests for ABI and node primitives
+# Run host unit tests for ABI and SPSC ring/node primitives
 cargo test
 
-# Cross-compile the higher-half ELF64 kernel (x86_64-unknown-none)
+# Cross-compile the higher-half ELF64 kernel and Ring 3 Patchbay nodes
 cargo xtask build-kernel
+cargo xtask build-nodes
 
-# Run headless QEMU Ring 0 self-test oracle (UEFI/Limine + COM1 + isa-debug-exit)
+# Run headless QEMU M1+M2 self-test oracle (UEFI/Limine + COM1 + isa-debug-exit)
 cargo xtask test
 
-# Boot interactively in QEMU with graphical window + serial output
+# Boot interactively in QEMU with graphical window + keyboard -> fb-console pipeline
 cargo xtask run
 ```
