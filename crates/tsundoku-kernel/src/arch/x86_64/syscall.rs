@@ -77,7 +77,8 @@ extern "C" fn syscall_entry() {
         "push qword ptr gs:[8]",
         "swapgs",
 
-        // Save SYSRET return state and callee-saved GPRs.
+        // Save SYSRET return state, callee-saved GPRs, and caller-saved GPRs so `syscall`
+        // strictly preserves every user register except `rax` (return), `rcx` (RIP), `r11` (RFLAGS).
         "push rcx",
         "push r11",
         "push rbx",
@@ -86,7 +87,13 @@ extern "C" fn syscall_entry() {
         "push r13",
         "push r14",
         "push r15",
-        "sub rsp, 8", // 10 * 8 = 80 bytes -> 16-byte aligned before `call`
+        "push rdi",
+        "push rsi",
+        "push rdx",
+        "push r8",
+        "push r9",
+        "push r10",
+        "sub rsp, 8", // 16 * 8 = 128 bytes -> 16-byte aligned before `call`
 
         // Remap Tsundoku syscall ABI (rax=nr, rdi=a1, rsi=a2, rdx=a3) -> SysV C args.
         "mov rcx, rdx",
@@ -98,6 +105,12 @@ extern "C" fn syscall_entry() {
         // Restore state with interrupts disabled before returning to Ring 3.
         "cli",
         "add rsp, 8",
+        "pop r10",
+        "pop r9",
+        "pop r8",
+        "pop rdx",
+        "pop rsi",
+        "pop rdi",
         "pop r15",
         "pop r14",
         "pop r13",
