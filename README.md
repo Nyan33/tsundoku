@@ -124,3 +124,9 @@ cargo xtask build-iso --release
 ```
 
 Every push to `main` (or `v*` release tag) also triggers the [Build Bootable ISO](.github/workflows/build-iso.yml) GitHub Actions runner, which verifies tests/clippy/QEMU SMP oracle, builds `tsundoku-os-x86_64.iso` + `bunko.img`, smoke-tests booting the ISO directly in QEMU, and uploads downloadable artifacts.
+
+---
+
+## License
+
+Tsundoku OS is licensed under the **GNU General Public License v3.0** — see [LICENSE](LICENSE) for details.
