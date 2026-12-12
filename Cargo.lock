@@ -129,6 +129,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "tsundoku-satsu"
+version = "0.1.0"
+dependencies = [
+ "tsundoku-abi",
+]
+
+[[package]]
 name = "uam-probe"
 version = "0.1.0"
 dependencies = [

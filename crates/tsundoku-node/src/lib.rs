@@ -7,10 +7,11 @@ use core::sync::atomic::Ordering;
 
 pub use tsundoku_abi as abi;
 pub use tsundoku_abi::{
-    AbiError, BannerFrameMeta, ConsoleTextChunk, ControlPage, FrameCapId, FramebufferMeta,
-    IrqEventPayload, KeyEventPayload, KeyModifiers, MAX_BOUND_PORTS, MsgFlags, MsgSlot, NodeId,
-    PAGE_SIZE, PagePerms, PageTransferDesc, PortDirection, PortId, PortState, RING_SLOTS_OFFSET,
-    RingHeader, SYS_DEBUG_LOG_NR, SYS_SYNC_NR, SchemaId, SyncFlags, WaitMask, schema,
+    AbiError, BannerFrameMeta, ConsoleTextChunk, ControlOp, ControlPage, FrameCapId,
+    FramebufferMeta, IrqEventPayload, KeyEventPayload, KeyModifiers, MAX_BOUND_PORTS, MsgFlags,
+    MsgSlot, NodeId, PAGE_SIZE, PagePerms, PageTransferDesc, PortDirection, PortId, PortState,
+    RING_SLOTS_OFFSET, RingHeader, SYS_DEBUG_LOG_NR, SYS_SYNC_NR, SchemaId, ShishoControlCmd,
+    ShishoControlReply, SpawnCapFlags, SyncFlags, WaitMask, schema,
 };
 
 /// Invokes the single Tsundoku OS synchronization syscall (`sys_sync`).
@@ -299,6 +300,25 @@ impl ControlPageClient {
         } else {
             None
         }
+    }
+
+    /// Returns the read-only boot `Satsu` config slice mapped for `Shisho` (if present).
+    #[inline]
+    pub fn boot_config_str(&self) -> Option<&str> {
+        let p = self.page();
+        if p.config_vaddr == 0 || p.config_len == 0 {
+            return None;
+        }
+        // SAFETY: Kernel mapped read-only boot config bytes at `config_vaddr` for `config_len`.
+        let bytes =
+            unsafe { core::slice::from_raw_parts(p.config_vaddr as *const u8, p.config_len as usize) };
+        core::str::from_utf8(bytes).ok()
+    }
+
+    /// Returns `true` when the kernel booted in QEMU self-test oracle mode.
+    #[inline]
+    pub fn is_self_test_mode(&self) -> bool {
+        (self.page().boot_flags & ControlPage::BOOT_FLAG_SELF_TEST) != 0
     }
 
     pub fn open_reader(&self, slot: u8) -> Option<RingReader> {

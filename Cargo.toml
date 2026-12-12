@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/tsundoku-abi",
+    "crates/tsundoku-satsu",
     "crates/tsundoku-node",
     "crates/tsundoku-kernel",
     "nodes/kbd-ps2",
@@ -13,6 +14,7 @@ members = [
 ]
 default-members = [
     "crates/tsundoku-abi",
+    "crates/tsundoku-satsu",
     "crates/tsundoku-node",
     "xtask",
 ]
@@ -30,4 +32,5 @@ linked_list_allocator = { version = "0.10.5", default-features = false, features
 spin = { version = "0.12.3", default-features = false, features = ["mutex", "spin_mutex", "once", "rwlock"] }
 x86_64 = { version = "0.15.5", default-features = false, features = ["instructions", "abi_x86_interrupt"] }
 tsundoku-abi = { path = "crates/tsundoku-abi" }
+tsundoku-satsu = { path = "crates/tsundoku-satsu" }
 tsundoku-node = { path = "crates/tsundoku-node" }

@@ -54,6 +54,9 @@ pub const USER_ARENA_BASE_VADDR: u64 = 0x0000_0000_5000_0000;
 /// Base lower-half virtual address for kernel-assigned `PAGE_TRANSFER` receive mappings.
 pub const USER_RECV_ARENA_BASE_VADDR: u64 = 0x0000_0000_6000_0000;
 
+/// Lower-half virtual address where `Hon` maps read-only `boot.satsu.toml` for `Shisho`.
+pub const USER_BOOT_CONFIG_VADDR: u64 = 0x0000_0000_3000_0000;
+
 /// Default number of initial 4 KiB owned pages mapped into each Ring 3 node's arena (128 KiB).
 pub const DEFAULT_USER_ARENA_PAGES: usize = 32;
 
@@ -150,6 +153,7 @@ pub mod schema {
     pub const FS_DELTA_V1: SchemaId = SchemaId::from_name("tsundoku.fs.delta.v1");
     pub const NET_PACKET_V1: SchemaId = SchemaId::from_name("tsundoku.net.packet.v1");
     pub const FOREIGN_SYSCALL_V1: SchemaId = SchemaId::from_name("tsundoku.compat.syscall.v1");
+    pub const CONTROL_V1: SchemaId = SchemaId::from_name("tsundoku.control.v1");
 }
 
 /// Negative error codes returned by `sys_sync` (encoded as `-(err as i64)`).
@@ -815,6 +819,280 @@ impl BannerFrameMeta {
     }
 }
 
+/// Supervisor control command opcode sent by `Shisho` over `tsundoku.control.v1`.
+#[repr(u16)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ControlOp {
+    SpawnNode = 1,
+    DestroyNode = 2,
+    CreatePort = 3,
+    BindPort = 4,
+    SetPortState = 5,
+    RewirePort = 6,
+    QueryNodeStatus = 7,
+}
+
+impl ControlOp {
+    pub const fn from_u16(raw: u16) -> Option<Self> {
+        match raw {
+            1 => Some(Self::SpawnNode),
+            2 => Some(Self::DestroyNode),
+            3 => Some(Self::CreatePort),
+            4 => Some(Self::BindPort),
+            5 => Some(Self::SetPortState),
+            6 => Some(Self::RewirePort),
+            7 => Some(Self::QueryNodeStatus),
+            _ => None,
+        }
+    }
+}
+
+bitflags! {
+    /// Capability flags requested by `Shisho` when spawning a Ring 3 node.
+    #[repr(transparent)]
+    #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+    pub struct SpawnCapFlags: u16 {
+        /// Grant `MmioCap` to the primary Limine linear framebuffer.
+        const FRAMEBUFFER_MMIO = 1 << 0;
+        /// Grant `IoPortCap(0x60, 0x64)` for the PS/2 i8042 controller.
+        const PS2_IOPORTS = 1 << 1;
+    }
+}
+
+/// 48-byte inline supervisor control command (`Shisho` -> `Hon`) over `schema::CONTROL_V1`.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct ShishoControlCmd {
+    pub op: u16,
+    pub flags: u16,
+    pub arg_u32: u32,
+    pub arg0: u64,
+    pub arg1: u64,
+    pub name: [u8; 24],
+}
+
+impl ShishoControlCmd {
+    pub const BYTE_LEN: usize = MAX_INLINE_PAYLOAD;
+    pub const NO_IRQ_GSI: u32 = u32::MAX;
+
+    pub fn spawn_node(binary_name: &str, caps: SpawnCapFlags) -> Result<Self, AbiError> {
+        let bytes = binary_name.as_bytes();
+        if bytes.is_empty() || bytes.len() > 24 {
+            return Err(AbiError::InvalidArg);
+        }
+        let mut name = [0u8; 24];
+        name[..bytes.len()].copy_from_slice(bytes);
+        Ok(Self {
+            op: ControlOp::SpawnNode as u16,
+            flags: caps.bits(),
+            arg_u32: bytes.len() as u32,
+            arg0: 0,
+            arg1: 0,
+            name,
+        })
+    }
+
+    pub const fn destroy_node(node_id: NodeId) -> Self {
+        Self {
+            op: ControlOp::DestroyNode as u16,
+            flags: 0,
+            arg_u32: 0,
+            arg0: node_id.0,
+            arg1: 0,
+            name: [0; 24],
+        }
+    }
+
+    pub const fn create_port(schema_id: SchemaId, irq_gsi: Option<u32>) -> Self {
+        let gsi = match irq_gsi {
+            Some(g) => g,
+            None => Self::NO_IRQ_GSI,
+        };
+        Self {
+            op: ControlOp::CreatePort as u16,
+            flags: 0,
+            arg_u32: gsi,
+            arg0: schema_id.0,
+            arg1: 0,
+            name: [0; 24],
+        }
+    }
+
+    pub const fn bind_port(
+        port_id: PortId,
+        node_id: NodeId,
+        local_slot: u8,
+        dir: PortDirection,
+    ) -> Self {
+        Self {
+            op: ControlOp::BindPort as u16,
+            flags: dir as u16,
+            arg_u32: local_slot as u32,
+            arg0: port_id.0,
+            arg1: node_id.0,
+            name: [0; 24],
+        }
+    }
+
+    pub const fn set_port_state(port_id: PortId, state: PortState) -> Self {
+        Self {
+            op: ControlOp::SetPortState as u16,
+            flags: 0,
+            arg_u32: state as u32,
+            arg0: port_id.0,
+            arg1: 0,
+            name: [0; 24],
+        }
+    }
+
+    pub const fn rewire_port(
+        port_id: PortId,
+        new_node_id: NodeId,
+        new_local_slot: u8,
+        dir: PortDirection,
+    ) -> Self {
+        Self {
+            op: ControlOp::RewirePort as u16,
+            flags: dir as u16,
+            arg_u32: new_local_slot as u32,
+            arg0: port_id.0,
+            arg1: new_node_id.0,
+            name: [0; 24],
+        }
+    }
+
+    pub const fn query_node_status(node_id: NodeId) -> Self {
+        Self {
+            op: ControlOp::QueryNodeStatus as u16,
+            flags: 0,
+            arg_u32: 0,
+            arg0: node_id.0,
+            arg1: 0,
+            name: [0; 24],
+        }
+    }
+
+    pub fn name_str(&self) -> Option<&str> {
+        let len = (self.arg_u32 as usize).min(24);
+        core::str::from_utf8(&self.name[..len]).ok()
+    }
+
+    pub fn to_bytes(&self) -> [u8; Self::BYTE_LEN] {
+        let mut buf = [0u8; Self::BYTE_LEN];
+        buf[0..2].copy_from_slice(&self.op.to_le_bytes());
+        buf[2..4].copy_from_slice(&self.flags.to_le_bytes());
+        buf[4..8].copy_from_slice(&self.arg_u32.to_le_bytes());
+        buf[8..16].copy_from_slice(&self.arg0.to_le_bytes());
+        buf[16..24].copy_from_slice(&self.arg1.to_le_bytes());
+        buf[24..48].copy_from_slice(&self.name);
+        buf
+    }
+
+    pub fn from_bytes(buf: &[u8]) -> Option<Self> {
+        if buf.len() < Self::BYTE_LEN {
+            return None;
+        }
+        let mut u16_b = [0u8; 2];
+        let mut u32_b = [0u8; 4];
+        let mut u64_b = [0u8; 8];
+        let mut name = [0u8; 24];
+
+        u16_b.copy_from_slice(&buf[0..2]);
+        let op = u16::from_le_bytes(u16_b);
+        u16_b.copy_from_slice(&buf[2..4]);
+        let flags = u16::from_le_bytes(u16_b);
+        u32_b.copy_from_slice(&buf[4..8]);
+        let arg_u32 = u32::from_le_bytes(u32_b);
+        u64_b.copy_from_slice(&buf[8..16]);
+        let arg0 = u64::from_le_bytes(u64_b);
+        u64_b.copy_from_slice(&buf[16..24]);
+        let arg1 = u64::from_le_bytes(u64_b);
+        name.copy_from_slice(&buf[24..48]);
+
+        Some(Self {
+            op,
+            flags,
+            arg_u32,
+            arg0,
+            arg1,
+            name,
+        })
+    }
+
+    pub fn to_msg_slot(&self, seq: u32) -> Result<MsgSlot, AbiError> {
+        MsgSlot::inline(schema::CONTROL_V1, seq, &self.to_bytes())
+    }
+
+    pub fn from_msg_slot(slot: &MsgSlot) -> Option<Self> {
+        if slot.schema_id != schema::CONTROL_V1
+            || !slot.flags.contains(MsgFlags::INLINE)
+            || (slot.len as usize) < Self::BYTE_LEN
+        {
+            return None;
+        }
+        Self::from_bytes(&slot.payload[..Self::BYTE_LEN])
+    }
+}
+
+/// 24-byte inline supervisor control reply (`Hon` -> `Shisho`) over `schema::CONTROL_V1`.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct ShishoControlReply {
+    pub req_seq: u32,
+    pub status: i32,
+    pub value0: u64,
+    pub value1: u64,
+}
+
+impl ShishoControlReply {
+    pub const BYTE_LEN: usize = 24;
+
+    pub fn to_bytes(&self) -> [u8; Self::BYTE_LEN] {
+        let mut buf = [0u8; Self::BYTE_LEN];
+        buf[0..4].copy_from_slice(&self.req_seq.to_le_bytes());
+        buf[4..8].copy_from_slice(&self.status.to_le_bytes());
+        buf[8..16].copy_from_slice(&self.value0.to_le_bytes());
+        buf[16..24].copy_from_slice(&self.value1.to_le_bytes());
+        buf
+    }
+
+    pub fn from_bytes(buf: &[u8]) -> Option<Self> {
+        if buf.len() < Self::BYTE_LEN {
+            return None;
+        }
+        let mut u32_b = [0u8; 4];
+        let mut u64_b = [0u8; 8];
+        u32_b.copy_from_slice(&buf[0..4]);
+        let req_seq = u32::from_le_bytes(u32_b);
+        u32_b.copy_from_slice(&buf[4..8]);
+        let status = i32::from_le_bytes(u32_b);
+        u64_b.copy_from_slice(&buf[8..16]);
+        let value0 = u64::from_le_bytes(u64_b);
+        u64_b.copy_from_slice(&buf[16..24]);
+        let value1 = u64::from_le_bytes(u64_b);
+        Some(Self {
+            req_seq,
+            status,
+            value0,
+            value1,
+        })
+    }
+
+    pub fn to_msg_slot(&self, seq: u32) -> Result<MsgSlot, AbiError> {
+        MsgSlot::inline(schema::CONTROL_V1, seq, &self.to_bytes())
+    }
+
+    pub fn from_msg_slot(slot: &MsgSlot) -> Option<Self> {
+        if slot.schema_id != schema::CONTROL_V1
+            || !slot.flags.contains(MsgFlags::INLINE)
+            || (slot.len as usize) < Self::BYTE_LEN
+        {
+            return None;
+        }
+        Self::from_bytes(&slot.payload[..Self::BYTE_LEN])
+    }
+}
+
 /// Per-node 4 KiB control page shared between a Ring 3 node and the Ring 0 kernel.
 #[repr(C, align(4096))]
 #[derive(Debug)]
@@ -828,17 +1106,23 @@ pub struct ControlPage {
     pub fb: FramebufferMeta,
     pub arena_vaddr: u64,
     pub arena_pages: u32,
-    pub _arena_pad: u32,
+    pub boot_flags: u32,
+    pub config_vaddr: u64,
+    pub config_len: u32,
+    pub _config_pad: u32,
     pub _reserved: [u8; PAGE_SIZE
         - 24
         - MAX_BOUND_PORTS * size_of::<PortId>()
         - MAX_BOUND_PORTS * size_of::<u64>()
         - MAX_BOUND_PORTS
         - size_of::<FramebufferMeta>()
-        - 16],
+        - 32],
 }
 
 impl ControlPage {
+    /// Flag in `boot_flags` indicating the kernel is running in QEMU self-test oracle mode.
+    pub const BOOT_FLAG_SELF_TEST: u32 = 1 << 0;
+
     /// Creates a zero-initialized [`ControlPage`] for `node_id`.
     pub const fn new(node_id: NodeId) -> Self {
         Self {
@@ -851,14 +1135,17 @@ impl ControlPage {
             fb: FramebufferMeta::ZEROED,
             arena_vaddr: 0,
             arena_pages: 0,
-            _arena_pad: 0,
+            boot_flags: 0,
+            config_vaddr: 0,
+            config_len: 0,
+            _config_pad: 0,
             _reserved: [0u8; PAGE_SIZE
                 - 24
                 - MAX_BOUND_PORTS * size_of::<PortId>()
                 - MAX_BOUND_PORTS * size_of::<u64>()
                 - MAX_BOUND_PORTS
                 - size_of::<FramebufferMeta>()
-                - 16],
+                - 32],
         }
     }
 }
@@ -876,6 +1163,8 @@ const _: () = {
     assert!(size_of::<RingHeader>() == 3 * CACHE_LINE_SIZE);
     assert!(size_of::<FramebufferMeta>() == 32);
     assert!(size_of::<BannerFrameMeta>() == 16);
+    assert!(size_of::<ShishoControlCmd>() == MAX_INLINE_PAYLOAD);
+    assert!(size_of::<ShishoControlReply>() == 24);
     assert!(size_of::<ControlPage>() == PAGE_SIZE);
     assert!(align_of::<ControlPage>() == PAGE_SIZE);
 };

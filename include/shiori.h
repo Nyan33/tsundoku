@@ -29,6 +29,7 @@ extern "C" {
 #define SHIORI_USER_MMIO_BASE_VADDR    0x0000000040000000ULL
 #define SHIORI_USER_ARENA_BASE_VADDR   0x0000000050000000ULL
 #define SHIORI_USER_RECV_ARENA_VADDR   0x0000000060000000ULL
+#define SHIORI_USER_BOOT_CONFIG_VADDR  0x0000000030000000ULL
 
 /* SyncFlags */
 #define SHIORI_SYNC_WAIT_ANY       (1U << 0)
@@ -160,8 +161,11 @@ typedef struct alignas(4096) ShioriControlPage {
     ShioriFramebufferMeta fb;
     uint64_t arena_vaddr;
     uint32_t arena_pages;
-    uint32_t _arena_pad;
-    uint8_t _reserved[2936];
+    uint32_t boot_flags;
+    uint64_t config_vaddr;
+    uint32_t config_len;
+    uint32_t _config_pad;
+    uint8_t _reserved[2920];
 } ShioriControlPage;
 
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
