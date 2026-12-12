@@ -246,7 +246,6 @@ struct NetState {
     wifi_rssi: String,
     now_ms: i64,
     next_ephemeral_port: u16,
-    next_icmp_seq: u16,
 }
 
 impl NetState {
@@ -419,11 +418,27 @@ impl NetState {
         )
     }
 
-    fn cmd_ping(&mut self, nic: &mut PatchbayNic, target: &str, count: usize) -> String {
+    fn cmd_ping_streaming(
+        &mut self,
+        nic: &mut PatchbayNic,
+        rpc_out: &mut Option<RingWriter>,
+        target: &str,
+        count: usize,
+        fast: bool,
+    ) {
+        let mut emit = |client: &ControlPageClient, text: &str, is_final: bool| {
+            if let Some(rout) = rpc_out.as_mut() {
+                send_rpc_chunk(client, rout, text.as_bytes(), is_final);
+            }
+        };
+
         self.ensure_dhcp(nic, 3000);
         let dst = match self.resolve_host(nic, target) {
             Ok(ip) => ip,
-            Err(e) => return format!("ping: {e}\n"),
+            Err(e) => {
+                emit(&nic.client, &format!("ping: {e}\n"), true);
+                return;
+            }
         };
 
         let ident: u16 = 0x5453; // "TS"
@@ -437,20 +452,22 @@ impl NetState {
             }
         }
 
-        let mut out = format!("PING {target} ({dst}): 32 data bytes\n");
+        let header = format!("PING {target} ({dst}): 32 data bytes\n");
+        emit(&nic.client, &header, false);
+
         let wait_rx = WaitMask::bit(1).unwrap();
         let mut received = 0usize;
         let payload = *b"tsundoku-os-icmp-echo-payload-64";
+        let total = count.clamp(1, 16);
 
-        for _ in 0..count.clamp(1, 8) {
-            let seq = self.next_icmp_seq;
-            self.next_icmp_seq = self.next_icmp_seq.wrapping_add(1).max(1);
+        for seq in 1..=(total as u16) {
             let repr = Icmpv4Repr::EchoRequest {
                 ident,
                 seq_no: seq,
                 data: &payload,
             };
 
+            let send_tsc = unsafe { core::arch::x86_64::_rdtsc() };
             let send_ms = self.now_ms;
             let sent = {
                 let sock = self.sockets.get_mut::<icmp::Socket>(self.icmp_handle);
@@ -463,14 +480,18 @@ impl NetState {
                 }
             };
             if !sent {
-                out.push_str(&format!("icmp_seq={seq}: send buffer full\n"));
+                emit(
+                    &nic.client,
+                    &format!("icmp_seq={seq}: send buffer full\n"),
+                    false,
+                );
                 continue;
             }
             self.poll(nic);
 
             let mut got_reply = false;
             while (self.now_ms - send_ms) < 1500 {
-                self.step_wait(nic, wait_rx, 5);
+                self.step_wait(nic, wait_rx, 2);
                 let sock = self.sockets.get_mut::<icmp::Socket>(self.icmp_handle);
                 while let Ok((data, from)) = sock.recv() {
                     if let Ok(pkt) = Icmpv4Packet::new_checked(data)
@@ -482,11 +503,19 @@ impl NetState {
                         && r_id == ident
                         && r_seq == seq
                     {
-                        let rtt = (self.now_ms - send_ms).max(1);
-                        out.push_str(&format!(
+                        let now_tsc = unsafe { core::arch::x86_64::_rdtsc() };
+                        // Approximate real ms from TSC (~2.5 GHz) with fallback to logical step ms.
+                        let tsc_ms = now_tsc.saturating_sub(send_tsc) / 2_500_000;
+                        let rtt = if tsc_ms > 0 {
+                            tsc_ms
+                        } else {
+                            ((self.now_ms - send_ms).max(1)) as u64
+                        };
+                        let line = format!(
                             "{} bytes from {from}: icmp_seq={seq} time={rtt}ms\n",
                             r_data.len() + 8
-                        ));
+                        );
+                        emit(&nic.client, &line, false);
                         received += 1;
                         got_reply = true;
                         break;
@@ -497,15 +526,34 @@ impl NetState {
                 }
             }
             if !got_reply {
-                out.push_str(&format!("Request timeout for icmp_seq={seq}\n"));
+                emit(
+                    &nic.client,
+                    &format!("Request timeout for icmp_seq={seq}\n"),
+                    false,
+                );
+            }
+
+            // Pace interactive pings at ~1 packet per second like real Linux/macOS `ping`.
+            if !fast && usize::from(seq) < total {
+                let wait_start_tsc = unsafe { core::arch::x86_64::_rdtsc() };
+                // ~900 ms interval while continuing to service background ARP/RX traffic.
+                for _ in 0..90 {
+                    self.step_wait(nic, wait_rx, 10);
+                    let elapsed_ms =
+                        unsafe { core::arch::x86_64::_rdtsc() }.saturating_sub(wait_start_tsc)
+                            / 2_500_000;
+                    if elapsed_ms >= 900 {
+                        break;
+                    }
+                }
             }
         }
 
-        let loss = ((count - received) * 100) / count.max(1);
-        out.push_str(&format!(
-            "--- {target} ping statistics ---\n{count} packets transmitted, {received} received, {loss}% packet loss\n"
-        ));
-        out
+        let loss = ((total - received) * 100) / total.max(1);
+        let summary = format!(
+            "--- {target} ping statistics ---\n{total} packets transmitted, {received} received, {loss}% packet loss\n"
+        );
+        emit(&nic.client, &summary, true);
     }
 
     fn cmd_dns(&mut self, nic: &mut PatchbayNic, host: &str) -> String {
@@ -612,40 +660,57 @@ impl NetState {
         text
     }
 
-    fn handle_rpc(&mut self, nic: &mut PatchbayNic, cmd: &str) -> String {
+    fn handle_rpc(
+        &mut self,
+        nic: &mut PatchbayNic,
+        rpc_out: &mut Option<RingWriter>,
+        cmd: &str,
+    ) {
         let mut parts = cmd.split_whitespace();
         let verb = parts.next().unwrap_or("");
-        match verb {
+        if verb == "ping" {
+            let rest: Vec<&str> = parts.collect();
+            let fast = rest.iter().any(|&a| a == "--fast" || a == "-f");
+            let positional: Vec<&str> = rest
+                .into_iter()
+                .filter(|&a| !a.starts_with('-'))
+                .collect();
+            let Some(&target) = positional.first() else {
+                if let Some(rout) = rpc_out.as_mut() {
+                    send_rpc_reply(&nic.client, rout, b"usage: ping <ip_or_host> [count]\n");
+                }
+                return;
+            };
+            let count = positional
+                .get(1)
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(4);
+            self.cmd_ping_streaming(nic, rpc_out, target, count, fast);
+            return;
+        }
+
+        let reply = match verb {
             "ip" | "ifconfig" => {
                 self.ensure_dhcp(nic, 2500);
                 self.cmd_ip(nic)
             }
-            "ping" => {
-                let Some(target) = parts.next() else {
-                    return "usage: ping <ip_or_host> [count]\n".into();
-                };
-                let count = parts
-                    .next()
-                    .and_then(|s| s.parse::<usize>().ok())
-                    .unwrap_or(4);
-                self.cmd_ping(nic, target, count)
-            }
             "dns" | "nslookup" => {
                 let Some(host) = parts.next() else {
-                    return "usage: dns <hostname>\n".into();
+                    return send_if_some(&nic.client, rpc_out, b"usage: dns <hostname>\n");
                 };
                 self.cmd_dns(nic, host)
             }
             "curl" | "wget" => {
                 let Some(url) = parts.next() else {
-                    return "usage: curl <http://host[:port][/path]>\n".into();
+                    return send_if_some(&nic.client, rpc_out, b"usage: curl <http://host[:port][/path]>\n");
                 };
                 self.cmd_curl(nic, url)
             }
             "config" => self.cmd_config(nic, parts.collect()),
             "wifi" => self.cmd_wifi(parts.collect()),
             _ => format!("net-stack: unknown command '{verb}' (try ip, ping, dns, curl, config, wifi)\n"),
-        }
+        };
+        send_if_some(&nic.client, rpc_out, reply.as_bytes());
     }
 
     fn cmd_config(&mut self, nic: &mut PatchbayNic, args: Vec<&str>) -> String {
@@ -825,15 +890,21 @@ fn parse_ipv4(s: &str) -> Option<Ipv4Address> {
     }
 }
 
-fn send_rpc_reply(client: &ControlPageClient, out: &mut RingWriter, data: &[u8]) {
+fn send_if_some(client: &ControlPageClient, out: &mut Option<RingWriter>, data: &[u8]) {
+    if let Some(rout) = out.as_mut() {
+        send_rpc_reply(client, rout, data);
+    }
+}
+
+fn send_rpc_chunk(client: &ControlPageClient, out: &mut RingWriter, data: &[u8], is_final: bool) {
     let mut off = 0usize;
-    while off < data.len() || off == 0 {
+    while off < data.len() || (off == 0 && is_final) {
         let end = (off + 48).min(data.len());
         let mut slot = match MsgSlot::inline(schema::NET_RPC_V1, out.next_seq(), &data[off..end]) {
             Ok(s) => s,
             Err(_) => return,
         };
-        if end >= data.len() {
+        if is_final && end >= data.len() {
             slot.flags |= MsgFlags::END_OF_STREAM;
         }
         loop {
@@ -854,6 +925,10 @@ fn send_rpc_reply(client: &ControlPageClient, out: &mut RingWriter, data: &[u8])
         }
         off = end;
     }
+}
+
+fn send_rpc_reply(client: &ControlPageClient, out: &mut RingWriter, data: &[u8]) {
+    send_rpc_chunk(client, out, data, true);
 }
 
 #[unsafe(no_mangle)]
@@ -928,7 +1003,6 @@ pub extern "C" fn _start(cp_ptr: *const ControlPage) -> ! {
         wifi_rssi: String::new(),
         now_ms: 0,
         next_ephemeral_port: 49152,
-        next_icmp_seq: 1,
     };
 
     sys_debug_log("M8_NET_STACK_READY");
@@ -957,10 +1031,7 @@ pub extern "C" fn _start(cp_ptr: *const ControlPage) -> ! {
                 if slot.flags.contains(MsgFlags::END_OF_STREAM) {
                     let cmd_str = core::str::from_utf8(&cmd_buf).unwrap_or("").to_string();
                     cmd_buf.clear();
-                    let reply = state.handle_rpc(&mut nic, &cmd_str);
-                    if let Some(rout) = rpc_out.as_mut() {
-                        send_rpc_reply(&nic.client, rout, reply.as_bytes());
-                    }
+                    state.handle_rpc(&mut nic, &mut rpc_out, &cmd_str);
                 }
             }
         }

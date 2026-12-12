@@ -84,6 +84,7 @@ struct FbConsole {
     csi_private: bool,
     cursor_enabled: bool,
     cursor_drawn: bool,
+    pending_wrap: bool,
     cursor_saved: [u32; (CELL_W * 3) as usize],
     line_buf: [u8; 64],
     line_len: usize,
@@ -117,6 +118,7 @@ impl FbConsole {
             csi_private: false,
             cursor_enabled: true,
             cursor_drawn: false,
+            pending_wrap: false,
             cursor_saved: [BG_COLOR; (CELL_W * 3) as usize],
             line_buf: [0u8; 64],
             line_len: 0,
@@ -178,6 +180,7 @@ impl FbConsole {
         }
         self.col = 0;
         self.row = 0;
+        self.pending_wrap = false;
     }
 
     fn fill_rect_bg(&self, x0: u32, y0: u32, width: u32, height: u32) {
@@ -316,6 +319,7 @@ impl FbConsole {
             self.line_len = 0;
         }
         self.col = 0;
+        self.pending_wrap = false;
         self.row += 1;
         if self.row >= self.rows {
             self.scroll_up();
@@ -399,26 +403,32 @@ impl FbConsole {
                 let c = if p1 == 0 { 0 } else { u32::from(p1 - 1) };
                 self.row = r.min(self.rows.saturating_sub(1));
                 self.col = c.min(self.cols.saturating_sub(1));
+                self.pending_wrap = false;
             }
             b'A' => {
                 let n = u32::from(p0.max(1));
                 self.row = self.row.saturating_sub(n);
+                self.pending_wrap = false;
             }
             b'B' => {
                 let n = u32::from(p0.max(1));
                 self.row = (self.row + n).min(self.rows.saturating_sub(1));
+                self.pending_wrap = false;
             }
             b'C' => {
                 let n = u32::from(p0.max(1));
                 self.col = (self.col + n).min(self.cols.saturating_sub(1));
+                self.pending_wrap = false;
             }
             b'D' => {
                 let n = u32::from(p0.max(1));
                 self.col = self.col.saturating_sub(n);
+                self.pending_wrap = false;
             }
             b'G' => {
                 let c = if p0 == 0 { 0 } else { u32::from(p0 - 1) };
                 self.col = c.min(self.cols.saturating_sub(1));
+                self.pending_wrap = false;
             }
             b'J' => match p0 {
                 2 => self.clear(),
@@ -487,9 +497,13 @@ impl FbConsole {
                 },
                 AnsiState::Normal => match b {
                     0x1B => self.ansi_state = AnsiState::Esc,
-                    b'\r' => self.col = 0,
+                    b'\r' => {
+                        self.col = 0;
+                        self.pending_wrap = false;
+                    }
                     b'\n' => self.newline(),
                     b'\t' => {
+                        self.pending_wrap = false;
                         let next = ((self.col / 4) + 1) * 4;
                         let target = next.min(self.cols.saturating_sub(1));
                         let (fg, bg) = self.effective_colors();
@@ -499,6 +513,7 @@ impl FbConsole {
                         }
                     }
                     b'\x08' => {
+                        self.pending_wrap = false;
                         if self.col > 0 {
                             self.col -= 1;
                             self.draw_glyph(self.col, self.row, b' ', self.fg, BG_COLOR);
@@ -508,15 +523,20 @@ impl FbConsole {
                         }
                     }
                     0x20..=0x7E => {
+                        if self.pending_wrap {
+                            self.pending_wrap = false;
+                            self.newline();
+                        }
                         if self.line_len < self.line_buf.len() {
                             self.line_buf[self.line_len] = b;
                             self.line_len += 1;
                         }
                         let (fg, bg) = self.effective_colors();
                         self.draw_glyph(self.col, self.row, b, fg, bg);
-                        self.col += 1;
-                        if self.col >= self.cols {
-                            self.newline();
+                        if self.col + 1 >= self.cols {
+                            self.pending_wrap = true;
+                        } else {
+                            self.col += 1;
                         }
                     }
                     _ => {}

@@ -49,6 +49,13 @@ pub trait YomiHost {
     fn net_command(&mut self, _cmd: &str) -> Result<String, i32> {
         Err(-6)
     }
+    fn net_command_streaming(
+        &mut self,
+        cmd: &str,
+        _stream_to_stdout: bool,
+    ) -> Result<String, i32> {
+        self.net_command(cmd)
+    }
     fn open_nmtui(&mut self) -> Result<(), i32> {
         Err(-6)
     }
@@ -1702,7 +1709,17 @@ impl YomiShell {
                     ),
                 }
             }
-            "ip" | "ifconfig" | "ping" | "curl" | "wget" => {
+            "ping" => {
+                let full_cmd = argv.join(" ");
+                match host.net_command_streaming(&full_cmd, stdin.is_empty()) {
+                    Ok(resp) => (0, resp),
+                    Err(e) => (
+                        1,
+                        format!("net: ping unavailable (net-stack port not wired, err={e})\n"),
+                    ),
+                }
+            }
+            "ip" | "ifconfig" | "curl" | "wget" => {
                 let full_cmd = argv.join(" ");
                 match host.net_command(&full_cmd) {
                     Ok(resp) => (0, resp),

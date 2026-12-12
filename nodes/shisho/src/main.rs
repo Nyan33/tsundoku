@@ -2192,7 +2192,7 @@ fn run_m8_net_selftest(client: &ControlPageClient, ctrl: &mut ControlClient) {
 
     let ip_resp = call_net("ip", &mut rpc_out, &mut rpc_in);
     let ip_str = core::str::from_utf8(ip_resp.as_bytes()).unwrap_or("");
-    let ping_resp = call_net("ping 10.0.2.2 2", &mut rpc_out, &mut rpc_in);
+    let ping_resp = call_net("ping 10.0.2.2 2 --fast", &mut rpc_out, &mut rpc_in);
     let ping_str = core::str::from_utf8(ping_resp.as_bytes()).unwrap_or("");
     // M8.5 live checks: Custom DNS override + Wi-Fi scan/connect/status!
     let dns_set = call_net("config dns 1.1.1.1 8.8.8.8", &mut rpc_out, &mut rpc_in);

@@ -503,7 +503,7 @@ impl NmtuiApp {
                 }
                 TuiKey::Char(b'p') | TuiKey::Char(b'P') => {
                     let gw = self.cfg.gateway.clone();
-                    match backend.net_rpc(&format!("ping {gw} 2")) {
+                    match backend.net_rpc(&format!("ping {gw} 2 --fast")) {
                         Ok(out) => {
                             let summary = out.lines().last().unwrap_or("done");
                             self.toast = format!("Ping {gw}: {summary}");

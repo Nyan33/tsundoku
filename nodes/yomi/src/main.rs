@@ -389,6 +389,14 @@ impl YomiHost for RingYomiHost {
     }
 
     fn net_command(&mut self, cmd: &str) -> Result<String, i32> {
+        self.net_command_streaming(cmd, false)
+    }
+
+    fn net_command_streaming(
+        &mut self,
+        cmd: &str,
+        stream_to_stdout: bool,
+    ) -> Result<String, i32> {
         if self.net_out.is_none() {
             self.net_out = self.client.open_writer(6);
         }
@@ -421,7 +429,31 @@ impl YomiHost for RingYomiHost {
             match in_r.try_pop() {
                 Ok(rslot) => {
                     let take = (rslot.len as usize).min(48);
-                    response.extend_from_slice(&rslot.payload[..take]);
+                    let chunk = &rslot.payload[..take];
+                    if stream_to_stdout {
+                        if let Ok(s) = core::str::from_utf8(chunk) {
+                            if let Some(t_out) = self.text_out.as_mut() {
+                                let mut co = 0usize;
+                                let cb = s.as_bytes();
+                                while co < cb.len() {
+                                    let ce = (co + tsundoku_node::abi::MAX_CONSOLE_TEXT_BYTES)
+                                        .min(cb.len());
+                                    if let Ok(tc) = ConsoleTextChunk::from_bytes_slice(
+                                        &cb[co..ce],
+                                        ConsoleTextChunk::FLAG_FLUSH,
+                                    ) {
+                                        let seq = t_out.next_seq();
+                                        if let Ok(tslot) = tc.to_msg_slot(seq) {
+                                            Self::push_blocking(&self.client, t_out, 1, tslot);
+                                        }
+                                    }
+                                    co = ce;
+                                }
+                            }
+                        }
+                    } else {
+                        response.extend_from_slice(chunk);
+                    }
                     if rslot.flags.contains(MsgFlags::END_OF_STREAM) {
                         break;
                     }
@@ -513,8 +545,8 @@ impl YomiHost for RingYomiHost {
             })
             .unwrap_or((156, 48));
 
-        // Hide hardware underline cursor while Fude renders its own reverse-video editor cursor.
-        self.write_stdout("\x1b[?25l");
+        // Keep hardware blinking cursor visible so Fude's active line/column cursor is always clear!
+        self.write_stdout("\x1b[?25h");
         let mut editor = FudeEditor::new(path, &initial, cols, rows);
         let first_frame = editor.render();
         self.write_stdout(&first_frame);
