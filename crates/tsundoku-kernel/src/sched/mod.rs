@@ -10,12 +10,13 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use spin::Mutex;
 use tsundoku_abi::{
-    AbiError, ControlPage, DEFAULT_USER_ARENA_PAGES, FramebufferMeta, NodeId, PAGE_SIZE,
-    USER_ARENA_BASE_VADDR, USER_BOOT_CONFIG_VADDR, USER_CONTROL_PAGE_VADDR, USER_MMIO_BASE_VADDR,
+    AbiError, ControlPage, DEFAULT_DMA_PAGES, DEFAULT_USER_ARENA_PAGES, DmaRegionMeta,
+    FramebufferMeta, NodeId, PAGE_SIZE, PciDeviceMeta, USER_ARENA_BASE_VADDR,
+    USER_BOOT_CONFIG_VADDR, USER_CONTROL_PAGE_VADDR, USER_DMA_BASE_VADDR, USER_MMIO_BASE_VADDR,
     USER_RECV_ARENA_BASE_VADDR,
 };
-use x86_64::VirtAddr;
-use x86_64::structures::paging::PageTableFlags;
+use x86_64::structures::paging::{PageTableFlags, PhysFrame};
+use x86_64::{PhysAddr, VirtAddr};
 
 use crate::arch::current::{gdt, ioport::IoPortCap, syscall};
 use crate::hal;
@@ -136,6 +137,18 @@ pub fn spawn_user_node(
     io_caps: &[IoPortCap],
     fb_mmio: Option<(u64, u64, u32, u32, u32, u16)>,
 ) -> Result<NodeId, &'static str> {
+    spawn_user_node_ext(name, elf_bytes, io_caps, fb_mmio, false, None)
+}
+
+/// Extended Ring 3 node spawner supporting pinned `DmaCap` regions and PCI device metadata.
+pub fn spawn_user_node_ext(
+    name: &str,
+    elf_bytes: &[u8],
+    io_caps: &[IoPortCap],
+    fb_mmio: Option<(u64, u64, u32, u32, u32, u16)>,
+    grant_dma: bool,
+    pci_dev: Option<PciDeviceMeta>,
+) -> Result<NodeId, &'static str> {
     let space = AddressSpace::new_user()?;
     let loaded = elf::load_elf64(elf_bytes, &space)?;
 
@@ -179,6 +192,25 @@ pub fn spawn_user_node(
         space.map_user_page(va, frame, arena_flags)?;
     }
 
+    // Optionally allocate & map a physically contiguous pinned DMA region (`DmaCap`).
+    let mut dma_meta = DmaRegionMeta::ZEROED;
+    if grant_dma {
+        let base_frame = pmm::alloc_dma_frames(node_id, DEFAULT_DMA_PAGES)
+            .ok_or("OOM allocating contiguous DMA region")?;
+        let base_paddr = base_frame.start_address().as_u64();
+        for i in 0..DEFAULT_DMA_PAGES {
+            let paddr = base_paddr + (i * PAGE_SIZE) as u64;
+            let frame = PhysFrame::containing_address(PhysAddr::new(paddr));
+            let va = VirtAddr::new(USER_DMA_BASE_VADDR + (i * PAGE_SIZE) as u64);
+            space.map_user_page(va, frame, arena_flags)?;
+        }
+        dma_meta = DmaRegionMeta {
+            vaddr: USER_DMA_BASE_VADDR,
+            paddr: base_paddr,
+            size: (DEFAULT_DMA_PAGES * PAGE_SIZE) as u64,
+        };
+    }
+
     let mut kstack = vec![0u8; KERNEL_STACK_SIZE].into_boxed_slice();
     let kstack_top = ((kstack.as_mut_ptr() as u64) + KERNEL_STACK_SIZE as u64) & !0xF;
     let sel = gdt::selectors();
@@ -217,6 +249,10 @@ pub fn spawn_user_node(
             (*cp_hhdm).fb = fb_meta;
             (*cp_hhdm).arena_vaddr = USER_ARENA_BASE_VADDR;
             (*cp_hhdm).arena_pages = DEFAULT_USER_ARENA_PAGES as u32;
+            (*cp_hhdm).dma = dma_meta;
+            if let Some(dev) = pci_dev {
+                (*cp_hhdm).pci_dev = dev;
+            }
         }
 
         sched.tasks.push(Box::new(Task {

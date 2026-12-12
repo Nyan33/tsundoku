@@ -104,6 +104,7 @@ pub fn find_ovmf_firmware(qemu_bin: Option<&Path>) -> Option<PathBuf> {
 pub fn run_qemu(
     root: &Path,
     esp_dir: &Path,
+    bunko_img: Option<&Path>,
     mode: QemuMode,
     timeout: Duration,
 ) -> Result<QemuOutcome, String> {
@@ -119,7 +120,16 @@ pub fn run_qemu(
         .replace('\\', "/");
 
     let start = Instant::now();
-    let outcome = run_qemu_with_cpu(root, &qemu_bin, &ovmf_fd, &esp_rel, "max", mode, timeout)?;
+    let outcome = run_qemu_with_cpu(
+        root,
+        &qemu_bin,
+        &ovmf_fd,
+        &esp_rel,
+        bunko_img,
+        "max",
+        mode,
+        timeout,
+    )?;
 
     if !outcome.timed_out
         && start.elapsed() < Duration::from_secs(2)
@@ -133,6 +143,7 @@ pub fn run_qemu(
             &qemu_bin,
             &ovmf_fd,
             &esp_rel,
+            bunko_img,
             "qemu64,+apic",
             mode,
             timeout,
@@ -142,11 +153,13 @@ pub fn run_qemu(
     Ok(outcome)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_qemu_with_cpu(
     root: &Path,
     qemu_bin: &Path,
     ovmf_fd: &Path,
     esp_rel: &str,
+    bunko_img: Option<&Path>,
     cpu_model: &str,
     mode: QemuMode,
     timeout: Duration,
@@ -171,6 +184,18 @@ fn run_qemu_with_cpu(
         .arg("-device")
         .arg("isa-debug-exit,iobase=0xf4,iosize=0x04")
         .arg("-no-reboot");
+
+    if let Some(img) = bunko_img {
+        let img_rel = img
+            .strip_prefix(root)
+            .unwrap_or(img)
+            .to_string_lossy()
+            .replace('\\', "/");
+        cmd.arg("-drive")
+            .arg(format!("file={img_rel},format=raw,if=none,id=bunkodisk"))
+            .arg("-device")
+            .arg("virtio-blk-pci,drive=bunkodisk,disable-modern=on");
+    }
 
     if mode == QemuMode::Test {
         cmd.arg("-display")

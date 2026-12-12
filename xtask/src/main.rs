@@ -15,10 +15,22 @@ const TARGET_TRIPLE: &str = "x86_64-unknown-none";
 const QEMU_TEST_TIMEOUT: Duration = Duration::from_secs(30);
 const QEMU_EXIT_SUCCESS_CODE: i32 = 33; // (0x10 << 1) | 1
 
-const CORE_NODES: &[&str] = &["shisho", "kagami", "kbd-ps2", "router-demo", "fb-console"];
+const CORE_NODES: &[&str] = &[
+    "shisho",
+    "kagami",
+    "pci-bus",
+    "blk-virtio",
+    "blk-ram",
+    "kbd-ps2",
+    "router-demo",
+    "fb-console",
+];
 const TEST_NODES: &[&str] = &[
     "shisho",
     "kagami",
+    "pci-bus",
+    "blk-virtio",
+    "blk-ram",
     "kbd-ps2",
     "router-demo",
     "fb-console",
@@ -449,7 +461,15 @@ fn cmd_run(args: &[String]) -> ExitCode {
         }
     };
 
-    match run_qemu(&root, &esp_dir, QemuMode::Run, Duration::MAX) {
+    let bunko_img = root.join("target").join("bunko.img");
+    if !bunko_img.exists()
+        && let Err(msg) = bunko::build_bunko_image(&root, &bunko_img, 8)
+    {
+        eprintln!("[FAIL] {msg}");
+        return ExitCode::FAILURE;
+    }
+
+    match run_qemu(&root, &esp_dir, Some(&bunko_img), QemuMode::Run, Duration::MAX) {
         Ok(_) => ExitCode::SUCCESS,
         Err(msg) => {
             eprintln!("[FAIL] {msg}");
@@ -503,8 +523,20 @@ fn cmd_test(args: &[String]) -> ExitCode {
         }
     };
 
+    let bunko_img = root.join("target").join("bunko-test.img");
+    if let Err(msg) = bunko::build_bunko_image(&root, &bunko_img, 8) {
+        eprintln!("[FAIL] {msg}");
+        return ExitCode::FAILURE;
+    }
+
     println!("[INFO] Running headless QEMU M1–M4 self-test oracle (timeout 30s)...");
-    let outcome = match run_qemu(&root, &esp_dir, QemuMode::Test, QEMU_TEST_TIMEOUT) {
+    let outcome = match run_qemu(
+        &root,
+        &esp_dir,
+        Some(&bunko_img),
+        QemuMode::Test,
+        QEMU_TEST_TIMEOUT,
+    ) {
         Ok(o) => o,
         Err(msg) => {
             eprintln!("[FAIL] {msg}");

@@ -365,14 +365,26 @@ fn execute_shisho_cmd(req_seq: u32, cmd: &ShishoControlCmd) -> ShishoControlRepl
                 return err_reply(req_seq, AbiError::InvalidArg);
             };
             let caps = SpawnCapFlags::from_bits_truncate(cmd.flags);
-            let mut io_caps = [IoPortCap::single(0); 2];
-            let io_slice: &[IoPortCap] = if caps.contains(SpawnCapFlags::PS2_IOPORTS) {
-                io_caps[0] = IoPortCap::single(0x60);
-                io_caps[1] = IoPortCap::single(0x64);
-                &io_caps[..2]
-            } else {
-                &[]
-            };
+            let mut io_caps = Vec::new();
+            if caps.contains(SpawnCapFlags::PS2_IOPORTS) {
+                io_caps.push(IoPortCap::single(0x60));
+                io_caps.push(IoPortCap::single(0x64));
+            }
+            if caps.contains(SpawnCapFlags::PCI_CONFIG) {
+                io_caps.push(IoPortCap::range(0x0CF8, 8));
+            }
+            let mut grant_dma = caps.contains(SpawnCapFlags::DMA_BUFFER);
+            let mut pci_dev = None;
+            if caps.contains(SpawnCapFlags::VIRTIO_BLK) {
+                let Some(dev) = crate::arch::current::pci::find_virtio_blk_writable() else {
+                    return err_reply(req_seq, AbiError::InvalidArg);
+                };
+                if dev.bar0_is_io != 0 && dev.bar0_addr > 0 && dev.bar0_size > 0 {
+                    io_caps.push(IoPortCap::range(dev.bar0_addr as u16, dev.bar0_size as u16));
+                }
+                grant_dma = true;
+                pci_dev = Some(dev);
+            }
             let fb_mmio = if caps.contains(SpawnCapFlags::FRAMEBUFFER_MMIO) {
                 crate::primary_framebuffer().map(|fb| {
                     (
@@ -387,7 +399,7 @@ fn execute_shisho_cmd(req_seq: u32, cmd: &ShishoControlCmd) -> ShishoControlRepl
             } else {
                 None
             };
-            match sched::spawn_user_node(name, bytes, io_slice, fb_mmio) {
+            match sched::spawn_user_node_ext(name, bytes, &io_caps, fb_mmio, grant_dma, pci_dev) {
                 Ok(node_id) => ok_reply(req_seq, node_id.0, 0),
                 Err(_) => err_reply(req_seq, AbiError::OutOfMemory),
             }

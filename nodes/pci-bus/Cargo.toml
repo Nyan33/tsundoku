@@ -1,0 +1,10 @@
+[package]
+name = "pci-bus"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Tsundoku OS Ring 3 PCI bus enumerator node"
+
+[dependencies]
+tsundoku-node.workspace = true

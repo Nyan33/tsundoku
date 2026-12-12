@@ -18,6 +18,7 @@ pub const FRAME_RESERVED: u16 = 1 << 2;
 #[allow(dead_code)]
 pub const FRAME_MMIO: u16 = 1 << 3;
 pub const FRAME_USER_OWNED: u16 = 1 << 4;
+pub const FRAME_DMA_PINNED: u16 = 1 << 5;
 
 /// Per-4KiB physical frame metadata required for MMU Move ownership tracking.
 #[repr(C)]
@@ -326,6 +327,25 @@ pub fn alloc_user_owned_frame(owner: NodeId) -> Option<PhysFrame<Size4KiB>> {
     Some(frame)
 }
 
+/// Allocates `count` physically contiguous zeroed frames pinned for Ring 3 DMA (`FRAME_DMA_PINNED`).
+pub fn alloc_dma_frames(owner: NodeId, count: usize) -> Option<PhysFrame<Size4KiB>> {
+    let base = alloc_contiguous_frames(count)?;
+    let start_idx = (base.start_address().as_u64() as usize) / PAGE_SIZE;
+    hal::without_interrupts(|| {
+        let mut guard = PMM.lock();
+        if let Some(state) = guard.as_mut() {
+            for idx in start_idx..start_idx + count {
+                if let Some(meta) = state.frames.get_mut(idx) {
+                    meta.flags = FRAME_DMA_PINNED;
+                    meta.owner_node = owner.0;
+                    meta.pin_count = 1;
+                }
+            }
+        }
+    });
+    Some(base)
+}
+
 /// Validates that `frame` is a transferable user-owned page belonging to `expected_owner` with `pin_count == 0`.
 pub fn verify_transferable(
     frame: PhysFrame<Size4KiB>,
@@ -387,19 +407,24 @@ pub fn reclaim_node_frames(dead_owner: NodeId) -> usize {
         };
         let mut reclaimed = 0usize;
         for (idx, meta) in state.frames.iter_mut().enumerate() {
-            if meta.flags == FRAME_USER_OWNED
+            let reclaimable_owned = meta.flags == FRAME_USER_OWNED
                 && meta.owner_node == dead_owner.0
-                && meta.pin_count == 0
-            {
+                && meta.pin_count == 0;
+            let reclaimable_dma =
+                meta.flags == FRAME_DMA_PINNED && meta.owner_node == dead_owner.0;
+            if reclaimable_owned || reclaimable_dma {
                 meta.flags = FRAME_FREE;
                 meta.owner_node = 0;
+                meta.pin_count = 0;
                 meta.generation = meta.generation.wrapping_add(1);
                 state.kernel_frames = state.kernel_frames.saturating_sub(1);
                 state.free_frames += 1;
                 if idx > 0 && idx < state.next_hint {
                     state.next_hint = idx;
                 }
-                reclaimed += 1;
+                if reclaimable_owned {
+                    reclaimed += 1;
+                }
             }
         }
         reclaimed

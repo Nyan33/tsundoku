@@ -15,6 +15,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
 
 [[package]]
+name = "blk-ram"
+version = "0.1.0"
+dependencies = [
+ "tsundoku-node",
+]
+
+[[package]]
+name = "blk-virtio"
+version = "0.1.0"
+dependencies = [
+ "tsundoku-node",
+]
+
+[[package]]
 name = "const_fn"
 version = "0.4.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -73,6 +87,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "224399e74b87b5f3557511d98dff8b14089b3dadafcab6bb93eab67d3aace965"
 dependencies = [
  "scopeguard",
+]
+
+[[package]]
+name = "pci-bus"
+version = "0.1.0"
+dependencies = [
+ "tsundoku-node",
 ]
 
 [[package]]

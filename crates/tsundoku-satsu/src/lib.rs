@@ -323,6 +323,9 @@ fn parse_caps_list(val: &str) -> Option<SpawnCapFlags> {
         match token {
             "ps2" => flags |= SpawnCapFlags::PS2_IOPORTS,
             "framebuffer" => flags |= SpawnCapFlags::FRAMEBUFFER_MMIO,
+            "pci_config" => flags |= SpawnCapFlags::PCI_CONFIG,
+            "virtio_blk" => flags |= SpawnCapFlags::VIRTIO_BLK,
+            "dma_buffer" => flags |= SpawnCapFlags::DMA_BUFFER,
             _ => return None,
         }
     }

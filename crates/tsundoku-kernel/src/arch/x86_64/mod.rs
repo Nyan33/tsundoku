@@ -5,6 +5,7 @@ pub mod debug_exit;
 pub mod gdt;
 pub mod idt;
 pub mod ioport;
+pub mod pci;
 pub mod serial;
 pub mod syscall;
 
