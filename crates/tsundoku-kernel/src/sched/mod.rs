@@ -1,6 +1,7 @@
 //! Preemptive round-robin Ring 3 scheduler with FXSAVE/FXRSTOR and IOPB switching.
 
 use alloc::boxed::Box;
+use alloc::string::String;
 use alloc::vec::Vec;
 use core::arch::naked_asm;
 use core::ptr;
@@ -8,8 +9,8 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use spin::Mutex;
 use tsundoku_abi::{
-    ControlPage, DEFAULT_USER_ARENA_PAGES, FramebufferMeta, NodeId, PAGE_SIZE,
-    USER_ARENA_BASE_VADDR, USER_CONTROL_PAGE_VADDR, USER_MMIO_BASE_VADDR,
+    AbiError, ControlPage, DEFAULT_USER_ARENA_PAGES, FramebufferMeta, NodeId, PAGE_SIZE,
+    USER_ARENA_BASE_VADDR, USER_BOOT_CONFIG_VADDR, USER_CONTROL_PAGE_VADDR, USER_MMIO_BASE_VADDR,
     USER_RECV_ARENA_BASE_VADDR,
 };
 use x86_64::VirtAddr;
@@ -55,7 +56,7 @@ enum TaskState {
 
 struct Task {
     node_id: NodeId,
-    name: &'static str,
+    name: String,
     is_user: bool,
     state: TaskState,
     address_space: Option<AddressSpace>,
@@ -104,7 +105,7 @@ pub fn init() {
         let kstack_top = hal::read_rsp() & !0xF;
         sched.tasks.push(Box::new(Task {
             node_id: NodeId(0),
-            name: "hon-kernel",
+            name: String::from("hon-kernel"),
             is_user: false,
             state: TaskState::Running,
             address_space: None,
@@ -129,7 +130,7 @@ pub fn set_active(active: bool) {
 
 /// Loads a static ELF64 userspace node into a fresh Ring 3 `AddressSpace` with its `ControlPage`.
 pub fn spawn_user_node(
-    name: &'static str,
+    name: &str,
     elf_bytes: &[u8],
     io_caps: &[IoPortCap],
     fb_mmio: Option<(u64, u64, u32, u32, u32, u16)>,
@@ -219,7 +220,7 @@ pub fn spawn_user_node(
 
         sched.tasks.push(Box::new(Task {
             node_id,
-            name,
+            name: String::from(name),
             is_user: true,
             state: TaskState::Ready,
             address_space: Some(space),
@@ -269,13 +270,106 @@ pub fn current_node_id() -> NodeId {
     })
 }
 
-pub fn current_node_name() -> &'static str {
+pub fn current_node_name() -> String {
     hal::without_interrupts(|| {
         let sched = SCHED.lock();
         sched
             .tasks
             .get(sched.current_idx)
-            .map_or("hon-kernel", |t| t.name)
+            .map_or_else(|| String::from("hon-kernel"), |t| t.name.clone())
+    })
+}
+
+/// Maps read-only `boot.satsu.toml` bytes into `node_id` (used for `Shisho`) and sets `boot_flags`.
+pub fn attach_boot_config(
+    node_id: NodeId,
+    config_bytes: &[u8],
+    is_self_test: bool,
+) -> Result<(), &'static str> {
+    let space = node_address_space(node_id).ok_or("node not found")?;
+    let cp_ptr = node_control_page(node_id).ok_or("control page not found")?;
+
+    let pages = config_bytes.len().div_ceil(PAGE_SIZE).max(1);
+    let hhdm = pmm::hhdm_offset();
+    for i in 0..pages {
+        let frame = pmm::alloc_zeroed_frame().ok_or("OOM allocating boot config page")?;
+        let src_start = i * PAGE_SIZE;
+        if src_start < config_bytes.len() {
+            let len = (config_bytes.len() - src_start).min(PAGE_SIZE);
+            let dst = hhdm.wrapping_add(frame.start_address().as_u64()) as *mut u8;
+            // SAFETY: Freshly allocated zeroed page mapped via HHDM.
+            unsafe {
+                core::ptr::copy_nonoverlapping(config_bytes.as_ptr().add(src_start), dst, len);
+            }
+        }
+        let va = VirtAddr::new(USER_BOOT_CONFIG_VADDR + (i * PAGE_SIZE) as u64);
+        space.map_user_page(va, frame, PageTableFlags::NO_EXECUTE)?;
+    }
+
+    // SAFETY: `cp_ptr` is the node's valid HHDM-mapped ControlPage.
+    unsafe {
+        (*cp_ptr).config_vaddr = USER_BOOT_CONFIG_VADDR;
+        (*cp_ptr).config_len = config_bytes.len() as u32;
+        if is_self_test {
+            (*cp_ptr).boot_flags |= ControlPage::BOOT_FLAG_SELF_TEST;
+        }
+    }
+    Ok(())
+}
+
+/// Terminates a target Ring 3 node by `NodeId` and reclaims all its `FRAME_USER_OWNED` frames.
+pub fn destroy_node(target: NodeId) -> Result<(), AbiError> {
+    if target.0 == 0 || target == current_node_id() {
+        return Err(AbiError::PermissionDenied);
+    }
+    let found_name = hal::without_interrupts(|| {
+        let mut sched = SCHED.lock();
+        let task = sched
+            .tasks
+            .iter_mut()
+            .find(|t| t.node_id == target && t.is_user)?;
+        task.state = TaskState::Dead;
+        task.active_cpus_mask = 0;
+        Some(task.name.clone())
+    });
+
+    let Some(name) = found_name else {
+        return Err(AbiError::InvalidArg);
+    };
+
+    let reclaimed = pmm::reclaim_node_frames(target);
+    crate::klog!(
+        "MM",
+        "Destroyed node '{}' ({}) and reclaimed {} owned frames",
+        name,
+        target.0,
+        reclaimed
+    );
+    Ok(())
+}
+
+/// Returns `true` if `node_id` exists and is not `Dead`.
+pub fn is_node_alive(node_id: NodeId) -> bool {
+    hal::without_interrupts(|| {
+        let sched = SCHED.lock();
+        sched
+            .tasks
+            .iter()
+            .find(|t| t.node_id == node_id)
+            .is_some_and(|t| t.state != TaskState::Dead)
+    })
+}
+
+/// Returns `NodeId` of the first spawned node with the given name (used by oracle).
+#[allow(dead_code)]
+pub fn find_node_by_name(name: &str) -> Option<NodeId> {
+    hal::without_interrupts(|| {
+        let sched = SCHED.lock();
+        sched
+            .tasks
+            .iter()
+            .find(|t| t.name == name)
+            .map(|t| t.node_id)
     })
 }
 
@@ -397,14 +491,14 @@ pub fn kill_current_user_task() -> ! {
         let mut sched = SCHED.lock();
         let cur = sched.current_idx;
         let mut dead_id = NodeId(0);
-        let mut dead_name = "";
+        let mut dead_name = String::new();
         if let Some(task) = sched.tasks.get_mut(cur)
             && task.is_user
         {
             task.state = TaskState::Dead;
             task.active_cpus_mask = 0;
             dead_id = task.node_id;
-            dead_name = task.name;
+            dead_name = task.name.clone();
         }
         let next = pick_next_task(&sched, cur).unwrap_or(0);
         sched.current_idx = next;
@@ -434,7 +528,7 @@ pub fn kill_current_user_task() -> ! {
             dead_node_name,
             dead_node_id.0
         );
-        crate::ipc::record_dead_node_reclaim(dead_node_name, reclaimed);
+        crate::ipc::record_dead_node_reclaim(&dead_node_name, reclaimed);
     }
 
     let (new_rsp, new_fx, new_kstack_top, new_space) = switch;

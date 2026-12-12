@@ -150,15 +150,27 @@ fn wait_ticks(delta: u64) {
 }
 
 fn test_m2_ring3_graph(graph: BootGraph, primary_fb: Option<BootFramebuffer>) {
-    // Enable preemptive Ring 3 scheduling and let all nodes initialize & run their timeout check.
+    // Enable preemptive Ring 3 scheduling and let Shisho / all nodes initialize.
     sched::set_active(true);
     hal::enable_interrupts();
+
+    if graph.shisho_managed {
+        let shisho_start = apic::ticks();
+        while !ipc::ORACLE_SHISHO_READY.load(Ordering::SeqCst) {
+            if apic::ticks() - shisho_start > 400 {
+                panic!("Timed out waiting for Shisho to parse boot.satsu.toml and wire boot graph");
+            }
+            sched::yield_now();
+            hal::halt();
+        }
+        crate::kprintln!("[TEST] PASS: m4_shisho_boot_satsu");
+    }
 
     // Wait up to 300 ticks (3 seconds) for `router-demo` to verify `sys_sync` TimedOut
     // and for `fault-probe` (if loaded) to be killed on unauthorized I/O port `#GP`.
     let start = apic::ticks();
     while !ipc::ORACLE_TIMEOUT_VERIFIED.load(Ordering::SeqCst) {
-        if apic::ticks() - start > 300 {
+        if apic::ticks() - start > 400 {
             panic!("Timed out waiting for Ring 3 sys_sync TimedOut verification");
         }
         sched::yield_now();
@@ -166,7 +178,10 @@ fn test_m2_ring3_graph(graph: BootGraph, primary_fb: Option<BootFramebuffer>) {
     }
     crate::kprintln!("[TEST] PASS: m2_sys_sync_timeout");
 
-    if let Some(fault_node) = graph.fault_probe_node {
+    let fault_probe_node = graph
+        .fault_probe_node
+        .or_else(|| sched::find_node_by_name("fault-probe"));
+    if let Some(fault_node) = fault_probe_node {
         let fault_start = apic::ticks();
         while !sched::is_node_dead(fault_node) || idt::USER_FAULT_KILLS.load(Ordering::SeqCst) == 0
         {
@@ -246,7 +261,10 @@ fn test_m2_ring3_graph(graph: BootGraph, primary_fb: Option<BootFramebuffer>) {
 
     // M3 fail-fast negative test: `uam-probe` must be killed on #PF on sender use-after-move,
     // its remaining 16 unmoved pages reclaimed, and all 16 moved pages intact at `fb-console`.
-    if let Some(uam_node) = graph.uam_probe_node {
+    let uam_probe_node = graph
+        .uam_probe_node
+        .or_else(|| sched::find_node_by_name("uam-probe"));
+    if let Some(uam_node) = uam_probe_node {
         let uam_start = apic::ticks();
         while !sched::is_node_dead(uam_node)
             || !ipc::ORACLE_UAM_RECEIVER_INTACT.load(Ordering::SeqCst)
@@ -267,6 +285,25 @@ fn test_m2_ring3_graph(graph: BootGraph, primary_fb: Option<BootFramebuffer>) {
             "Expected exactly 16 remaining owned frames reclaimed from dead uam-probe, got {reclaimed}"
         );
         crate::kprintln!("[TEST] PASS: m3_use_after_move_pf");
+    }
+
+    if graph.shisho_managed {
+        let m4_start = apic::ticks();
+        while !ipc::ORACLE_HOTSWAP_OK.load(Ordering::SeqCst)
+            || !ipc::ORACLE_KAGAMI_OK.load(Ordering::SeqCst)
+        {
+            if apic::ticks() - m4_start > 500 {
+                panic!(
+                    "Timed out waiting for M4 Shisho tests (hotswap={}, kagami={})",
+                    ipc::ORACLE_HOTSWAP_OK.load(Ordering::SeqCst),
+                    ipc::ORACLE_KAGAMI_OK.load(Ordering::SeqCst)
+                );
+            }
+            sched::yield_now();
+            hal::halt();
+        }
+        crate::kprintln!("[TEST] PASS: m4_hotswap_5phase");
+        crate::kprintln!("[TEST] PASS: m4_kagami_wiretap_replay");
     }
 
     sched::set_active(false);

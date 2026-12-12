@@ -6,14 +6,15 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use spin::Mutex;
 use tsundoku_abi::{
-    AbiError, ControlPage, DEFAULT_RING_CAPACITY, IrqEventPayload, MAX_BOUND_PORTS, MsgSlot,
-    NodeId, PAGE_SIZE, PortDirection, PortId, RING_SLOTS_OFFSET, RingHeader, SchemaId, SyncFlags,
-    USER_RING_BASE_VADDR, USER_RING_STRIDE, schema,
+    AbiError, ControlOp, ControlPage, DEFAULT_RING_CAPACITY, IrqEventPayload, MAX_BOUND_PORTS,
+    MsgSlot, NodeId, PAGE_SIZE, PortDirection, PortId, PortState, RING_SLOTS_OFFSET, RingHeader,
+    SchemaId, ShishoControlCmd, ShishoControlReply, SpawnCapFlags, SyncFlags, USER_RING_BASE_VADDR,
+    USER_RING_STRIDE, schema,
 };
 use x86_64::structures::paging::{PageTableFlags, PhysFrame, Size4KiB};
 use x86_64::{PhysAddr, VirtAddr};
 
-use crate::arch::current::apic;
+use crate::arch::current::{apic, ioport::IoPortCap};
 use crate::hal;
 use crate::mm::{pmm, transfer};
 use crate::sched;
@@ -48,10 +49,20 @@ impl PortRegistry {
     }
 }
 
+struct ShishoChannel {
+    shisho_node: NodeId,
+    cmd_port: PortId,
+    cmd_ring_hhdm: u64,
+    reply_port: PortId,
+    reply_ring_hhdm: u64,
+    reply_seq: u32,
+}
+
 static REGISTRY: Mutex<PortRegistry> = Mutex::new(PortRegistry::new());
+static SHISHO_CHANNEL: Mutex<Option<ShishoChannel>> = Mutex::new(None);
 static IRQ1_COUNT: AtomicU32 = AtomicU32::new(0);
 
-// M2–M3 QEMU oracle telemetry flags observed from userspace debug logs & kernel hooks.
+// M2–M4 QEMU oracle telemetry flags observed from userspace debug logs & kernel hooks.
 pub static ORACLE_TIMEOUT_VERIFIED: AtomicBool = AtomicBool::new(false);
 pub static ORACLE_FB_LINE_VERIFIED: AtomicBool = AtomicBool::new(false);
 pub static ORACLE_ZC_TRANSFER_VERIFIED: AtomicBool = AtomicBool::new(false);
@@ -59,6 +70,9 @@ pub static ORACLE_PINGPONG_VERIFIED: AtomicBool = AtomicBool::new(false);
 pub static ORACLE_UAM_RECEIVER_INTACT: AtomicBool = AtomicBool::new(false);
 pub static ORACLE_UAM_RECLAIMED_FRAMES: AtomicU32 = AtomicU32::new(0);
 pub static TOTAL_PAGES_TRANSFERRED: AtomicU32 = AtomicU32::new(0);
+pub static ORACLE_SHISHO_READY: AtomicBool = AtomicBool::new(false);
+pub static ORACLE_HOTSWAP_OK: AtomicBool = AtomicBool::new(false);
+pub static ORACLE_KAGAMI_OK: AtomicBool = AtomicBool::new(false);
 
 /// Creates a new shared SPSC `PortRing` backed by contiguous zeroed physical frames.
 pub fn create_port(schema_id: SchemaId, irq_gsi: Option<u32>) -> Result<PortId, &'static str> {
@@ -142,6 +156,315 @@ pub fn bind_port(
     }
 
     Ok(())
+}
+
+/// Sets up the privileged bidirectional `CONTROL_V1` command/reply rings for `Shisho` (slots 0 & 1).
+pub fn setup_shisho_control_ports(shisho_node: NodeId) -> Result<(), &'static str> {
+    let cmd_port = create_port(schema::CONTROL_V1, None)?;
+    let reply_port = create_port(schema::CONTROL_V1, None)?;
+
+    bind_port(cmd_port, shisho_node, 0, PortDirection::Output)?;
+    bind_port(reply_port, shisho_node, 1, PortDirection::Input)?;
+
+    let (cmd_ring_hhdm, reply_ring_hhdm) = hal::without_interrupts(|| {
+        let reg = REGISTRY.lock();
+        let c = reg.ports.iter().find(|p| p.id == cmd_port).map(|p| p.ring_hhdm_base);
+        let r = reg.ports.iter().find(|p| p.id == reply_port).map(|p| p.ring_hhdm_base);
+        (c.unwrap_or(0), r.unwrap_or(0))
+    });
+
+    hal::without_interrupts(|| {
+        *SHISHO_CHANNEL.lock() = Some(ShishoChannel {
+            shisho_node,
+            cmd_port,
+            cmd_ring_hhdm,
+            reply_port,
+            reply_ring_hhdm,
+            reply_seq: 1,
+        });
+    });
+
+    Ok(())
+}
+
+/// Updates `RingHeader.meta.state` (`Active` / `Paused` / `Draining` / `Closed`) on `port_id`.
+pub fn set_port_state(port_id: PortId, new_state: PortState) -> Result<(), AbiError> {
+    let peers = hal::without_interrupts(|| {
+        let reg = REGISTRY.lock();
+        let port = reg
+            .ports
+            .iter()
+            .find(|p| p.id == port_id)
+            .ok_or(AbiError::InvalidArg)?;
+        // SAFETY: `ring_hhdm_base` points to a valid kernel-created `PortRing`.
+        unsafe {
+            let hdr = &*(port.ring_hhdm_base as *const RingHeader);
+            hdr.meta.state.store(new_state as u32, Ordering::Release);
+        }
+        Ok((port.producer, port.consumer))
+    })?;
+
+    if new_state == PortState::Active {
+        if let Some((prod_node, _)) = peers.0 {
+            sched::wake_node(prod_node);
+        }
+        if let Some((cons_node, cons_slot)) = peers.1 {
+            if let Some(cp_ptr) = sched::node_control_page(cons_node) {
+                unsafe {
+                    (*cp_ptr)
+                        .ready_mask
+                        .fetch_or(1u64 << cons_slot, Ordering::Release);
+                }
+            }
+            sched::wake_node(cons_node);
+        }
+    }
+    Ok(())
+}
+
+/// Atomically rewires either the producer or consumer endpoint of `port_id` to `new_node_id`,
+/// preserving all queued messages and ring cursors (5-phase Hot-Swap phase 4).
+pub fn rewire_port(
+    port_id: PortId,
+    new_node_id: NodeId,
+    new_local_slot: u8,
+    dir: PortDirection,
+) -> Result<(), AbiError> {
+    if new_local_slot as usize >= MAX_BOUND_PORTS || dir == PortDirection::Unused {
+        return Err(AbiError::InvalidArg);
+    }
+
+    let ring_phys_base = hal::without_interrupts(|| {
+        let mut reg = REGISTRY.lock();
+        let port = reg
+            .ports
+            .iter_mut()
+            .find(|p| p.id == port_id)
+            .ok_or(AbiError::InvalidArg)?;
+        match dir {
+            PortDirection::Output => port.producer = Some((new_node_id, new_local_slot)),
+            PortDirection::Input => port.consumer = Some((new_node_id, new_local_slot)),
+            PortDirection::Unused => return Err(AbiError::InvalidArg),
+        }
+        Ok(port.ring_phys_base)
+    })?;
+
+    let space = sched::node_address_space(new_node_id).ok_or(AbiError::InvalidArg)?;
+    let ring_vaddr = USER_RING_BASE_VADDR + u64::from(new_local_slot) * USER_RING_STRIDE;
+    let flags = PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE;
+
+    for i in 0..RING_PAGES {
+        let off = (i * PAGE_SIZE) as u64;
+        let va = VirtAddr::new(ring_vaddr + off);
+        if space.translate_user(va).is_some() {
+            let _ = space.unmap_user_page(va);
+        }
+        let frame = PhysFrame::<Size4KiB>::containing_address(PhysAddr::new(ring_phys_base + off));
+        space
+            .map_user_page(va, frame, flags)
+            .map_err(|_| AbiError::OutOfMemory)?;
+    }
+
+    let cp_ptr = sched::node_control_page(new_node_id).ok_or(AbiError::InvalidArg)?;
+    // SAFETY: `cp_ptr` is the node's HHDM-mapped 4 KiB ControlPage.
+    unsafe {
+        let cp = &mut *cp_ptr;
+        cp.bound_ports[new_local_slot as usize] = port_id;
+        cp.port_vaddrs[new_local_slot as usize] = ring_vaddr;
+        cp.port_dirs[new_local_slot as usize] = dir as u8;
+    }
+
+    Ok(())
+}
+
+fn pop_slot_kernel(ring_hhdm_base: u64) -> Option<MsgSlot> {
+    // SAFETY: `ring_hhdm_base` points to a valid kernel-created `PortRing`.
+    unsafe {
+        let hdr = &*(ring_hhdm_base as *const RingHeader);
+        let cap_mask = hdr.meta.capacity_mask;
+        let head = hdr.consumer.head.load(Ordering::Relaxed);
+        let tail = hdr.producer.tail.load(Ordering::Acquire);
+        if head == tail {
+            return None;
+        }
+        let idx = (head & cap_mask) as usize;
+        let slots = (ring_hhdm_base as *const u8).add(RING_SLOTS_OFFSET) as *const MsgSlot;
+        let slot = ptr::read_volatile(slots.add(idx));
+        hdr.consumer
+            .head
+            .store(head.wrapping_add(1), Ordering::Release);
+        Some(slot)
+    }
+}
+
+fn process_shisho_commands(cp_ptr: *mut ControlPage) {
+    let channel_info = hal::without_interrupts(|| {
+        let guard = SHISHO_CHANNEL.lock();
+        guard.as_ref().map(|c| (c.cmd_ring_hhdm, c.reply_ring_hhdm, c.reply_port))
+    });
+    let Some((cmd_ring, reply_ring, _reply_port)) = channel_info else {
+        return;
+    };
+
+    let mut pushed_reply = false;
+    while let Some(slot) = pop_slot_kernel(cmd_ring) {
+        let req_seq = slot.seq;
+        let reply = match ShishoControlCmd::from_msg_slot(&slot) {
+            Some(cmd) => execute_shisho_cmd(req_seq, &cmd),
+            None => ShishoControlReply {
+                req_seq,
+                status: AbiError::InvalidArg.to_syscall_ret() as i32,
+                value0: 0,
+                value1: 0,
+            },
+        };
+
+        let reply_seq = hal::without_interrupts(|| {
+            let mut guard = SHISHO_CHANNEL.lock();
+            if let Some(ch) = guard.as_mut() {
+                let s = ch.reply_seq;
+                ch.reply_seq = ch.reply_seq.wrapping_add(1);
+                s
+            } else {
+                1
+            }
+        });
+
+        if let Ok(reply_slot) = reply.to_msg_slot(reply_seq)
+            && push_slot_kernel(reply_ring, reply_slot)
+        {
+            pushed_reply = true;
+        }
+    }
+
+    if pushed_reply {
+        // Mark reply slot 1 ready in Shisho's own ControlPage.
+        // SAFETY: Valid HHDM ControlPage pointer for Shisho.
+        unsafe {
+            (*cp_ptr).ready_mask.fetch_or(1u64 << 1, Ordering::Release);
+        }
+    }
+}
+
+fn execute_shisho_cmd(req_seq: u32, cmd: &ShishoControlCmd) -> ShishoControlReply {
+    let Some(op) = ControlOp::from_u16(cmd.op) else {
+        return ShishoControlReply {
+            req_seq,
+            status: AbiError::InvalidArg.to_syscall_ret() as i32,
+            value0: 0,
+            value1: 0,
+        };
+    };
+
+    match op {
+        ControlOp::SpawnNode => {
+            let Some(name) = cmd.name_str() else {
+                return err_reply(req_seq, AbiError::InvalidArg);
+            };
+            let Some(bytes) = crate::find_boot_module_bytes(name) else {
+                return err_reply(req_seq, AbiError::InvalidArg);
+            };
+            let caps = SpawnCapFlags::from_bits_truncate(cmd.flags);
+            let mut io_caps = [IoPortCap::single(0); 2];
+            let io_slice: &[IoPortCap] = if caps.contains(SpawnCapFlags::PS2_IOPORTS) {
+                io_caps[0] = IoPortCap::single(0x60);
+                io_caps[1] = IoPortCap::single(0x64);
+                &io_caps[..2]
+            } else {
+                &[]
+            };
+            let fb_mmio = if caps.contains(SpawnCapFlags::FRAMEBUFFER_MMIO) {
+                crate::primary_framebuffer().map(|fb| {
+                    (
+                        fb.phys_base,
+                        fb.size,
+                        fb.width,
+                        fb.height,
+                        fb.pitch,
+                        fb.bpp,
+                    )
+                })
+            } else {
+                None
+            };
+            match sched::spawn_user_node(name, bytes, io_slice, fb_mmio) {
+                Ok(node_id) => ok_reply(req_seq, node_id.0, 0),
+                Err(_) => err_reply(req_seq, AbiError::OutOfMemory),
+            }
+        }
+        ControlOp::DestroyNode => match sched::destroy_node(NodeId(cmd.arg0)) {
+            Ok(()) => ok_reply(req_seq, 0, 0),
+            Err(e) => err_reply(req_seq, e),
+        },
+        ControlOp::CreatePort => {
+            let irq_gsi = if cmd.arg_u32 == ShishoControlCmd::NO_IRQ_GSI {
+                None
+            } else {
+                Some(cmd.arg_u32)
+            };
+            match create_port(SchemaId(cmd.arg0), irq_gsi) {
+                Ok(port_id) => ok_reply(req_seq, port_id.0, 0),
+                Err(_) => err_reply(req_seq, AbiError::OutOfMemory),
+            }
+        }
+        ControlOp::BindPort => {
+            let dir = PortDirection::from_u8(cmd.flags as u8);
+            match bind_port(
+                PortId(cmd.arg0),
+                NodeId(cmd.arg1),
+                cmd.arg_u32 as u8,
+                dir,
+            ) {
+                Ok(()) => ok_reply(req_seq, 0, 0),
+                Err(_) => err_reply(req_seq, AbiError::InvalidArg),
+            }
+        }
+        ControlOp::SetPortState => {
+            let Some(state) = PortState::from_u32(cmd.arg_u32) else {
+                return err_reply(req_seq, AbiError::InvalidArg);
+            };
+            match set_port_state(PortId(cmd.arg0), state) {
+                Ok(()) => ok_reply(req_seq, 0, 0),
+                Err(e) => err_reply(req_seq, e),
+            }
+        }
+        ControlOp::RewirePort => {
+            let dir = PortDirection::from_u8(cmd.flags as u8);
+            match rewire_port(
+                PortId(cmd.arg0),
+                NodeId(cmd.arg1),
+                cmd.arg_u32 as u8,
+                dir,
+            ) {
+                Ok(()) => ok_reply(req_seq, 0, 0),
+                Err(e) => err_reply(req_seq, e),
+            }
+        }
+        ControlOp::QueryNodeStatus => {
+            let alive = u64::from(sched::is_node_alive(NodeId(cmd.arg0)));
+            ok_reply(req_seq, alive, 0)
+        }
+    }
+}
+
+#[inline]
+const fn ok_reply(req_seq: u32, value0: u64, value1: u64) -> ShishoControlReply {
+    ShishoControlReply {
+        req_seq,
+        status: 0,
+        value0,
+        value1,
+    }
+}
+
+#[inline]
+const fn err_reply(req_seq: u32, err: AbiError) -> ShishoControlReply {
+    ShishoControlReply {
+        req_seq,
+        status: err.to_syscall_ret() as i32,
+        value0: 0,
+        value1: 0,
+    }
 }
 
 /// Pushes an `IrqEventPayload` into the port bound to `gsi` and wakes its consumer node.
@@ -292,11 +615,20 @@ fn flush_notifications(
     cp_ptr: *mut ControlPage,
     notify_mask: u64,
 ) -> Result<(), AbiError> {
+    let shisho_cmd_match = hal::without_interrupts(|| {
+        let guard = SHISHO_CHANNEL.lock();
+        guard
+            .as_ref()
+            .filter(|c| c.shisho_node == sender_node)
+            .map(|c| c.cmd_port)
+    });
+
     // Gather `(port_id, ring_hhdm, transfer_tail, consumer_node, consumer_slot)` without holding REGISTRY
     // across MMU transfer operations.
     let mut work: [(PortId, u64, u32, NodeId, u8); 16] =
         [(PortId(0), 0, 0, NodeId(0), 0); 16];
     let mut work_count = 0usize;
+    let mut run_shisho_cmds = false;
 
     hal::without_interrupts(|| {
         let reg = REGISTRY.lock();
@@ -309,6 +641,10 @@ fn flush_notifications(
             }
             let port_id = cp.bound_ports[slot];
             if port_id.0 == 0 {
+                continue;
+            }
+            if shisho_cmd_match == Some(port_id) {
+                run_shisho_cmds = true;
                 continue;
             }
             if let Some(port) = reg.ports.iter().find(|p| p.id == port_id)
@@ -326,6 +662,10 @@ fn flush_notifications(
             }
         }
     });
+
+    if run_shisho_cmds {
+        process_shisho_commands(cp_ptr);
+    }
 
     for &(port_id, ring_hhdm, mut t_tail, consumer_node, consumer_slot) in &work[..work_count] {
         let batch = transfer::process_port_transfers(
@@ -392,7 +732,7 @@ fn collect_ready_bits(cp_ptr: *mut ControlPage, wait_mask: u64) -> u64 {
     ready
 }
 
-/// Observes diagnostic markers emitted by Ring 3 nodes during M2–M3 QEMU oracle testing.
+/// Observes diagnostic markers emitted by Ring 3 nodes during M2–M4 QEMU oracle testing.
 pub fn observe_user_debug_log(node_name: &str, msg: &str) {
     if msg.contains("M2_SYNC_TIMEOUT_OK") {
         ORACLE_TIMEOUT_VERIFIED.store(true, Ordering::SeqCst);
@@ -408,6 +748,15 @@ pub fn observe_user_debug_log(node_name: &str, msg: &str) {
     }
     if node_name == "fb-console" && msg.contains("M3_UAM_RECEIVER_INTACT") {
         ORACLE_UAM_RECEIVER_INTACT.store(true, Ordering::SeqCst);
+    }
+    if node_name == "shisho" && msg.contains("SHISHO_BOOT_GRAPH_READY") {
+        ORACLE_SHISHO_READY.store(true, Ordering::SeqCst);
+    }
+    if node_name == "shisho" && msg.contains("M4_HOTSWAP_100_OK") {
+        ORACLE_HOTSWAP_OK.store(true, Ordering::SeqCst);
+    }
+    if node_name == "shisho" && msg.contains("M4_KAGAMI_REPLAY_20_OK") {
+        ORACLE_KAGAMI_OK.store(true, Ordering::SeqCst);
     }
 }
 

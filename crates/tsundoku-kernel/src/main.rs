@@ -28,7 +28,7 @@ use tsundoku_abi::{MsgSlot, NodeId, PAGE_SIZE, PortDirection, SYS_SYNC_NR, schem
 
 use crate::arch::current::ioport::IoPortCap;
 
-const MAX_BOOT_MODULES: usize = 8;
+const MAX_BOOT_MODULES: usize = 16;
 
 #[derive(Copy, Clone)]
 pub struct BootFramebuffer {
@@ -128,17 +128,51 @@ fn copy_module_basename(path: &[u8]) -> ([u8; 32], usize) {
     (out, len)
 }
 
-/// Spawns and wires the M2 3-node graph (`kbd-ps2` -> `router-demo` -> `fb-console`),
-/// plus optional `fault-probe` node when present in boot modules.
+/// Looks up a Limine boot module by basename (`kbd-ps2`, `kagami`, `boot.satsu.toml`, ...).
+pub fn find_boot_module_bytes(name: &str) -> Option<&'static [u8]> {
+    let summary = BOOT_SUMMARY.get()?;
+    summary.modules[..summary.module_count]
+        .iter()
+        .find(|m| m.name_str() == name)
+        .map(BootModule::as_bytes)
+}
+
+/// Returns primary Limine linear framebuffer metadata, if available.
+pub fn primary_framebuffer() -> Option<BootFramebuffer> {
+    BOOT_SUMMARY.get()?.primary_fb
+}
+
+/// Boot graph handle passed to `selftest` (either `Shisho`-supervised or legacy static graph).
 pub struct BootGraph {
-    #[allow(dead_code)]
-    pub kbd_node: NodeId,
-    #[allow(dead_code)]
-    pub router_node: NodeId,
-    #[allow(dead_code)]
-    pub fb_node: NodeId,
+    pub shisho_managed: bool,
     pub fault_probe_node: Option<NodeId>,
     pub uam_probe_node: Option<NodeId>,
+}
+
+fn setup_shisho_supervisor(modules: &[BootModule]) -> Option<BootGraph> {
+    let shisho_mod = find_module(modules, "shisho")?;
+    let config_mod = find_module(modules, "boot.satsu.toml")?;
+
+    let shisho_node = sched::spawn_user_node("shisho", shisho_mod.as_bytes(), &[], None)
+        .expect("spawn Shisho supervisor failed");
+    let is_self_test = cfg!(feature = "self-test");
+    sched::attach_boot_config(shisho_node, config_mod.as_bytes(), is_self_test)
+        .expect("attach boot.satsu.toml to Shisho failed");
+    ipc::setup_shisho_control_ports(shisho_node)
+        .expect("setup Shisho CONTROL_V1 ports failed");
+
+    klog!(
+        "GRAPH",
+        "Launched Ring 3 supervisor Shisho ({}) with boot.satsu.toml ({} B)",
+        shisho_node.0,
+        config_mod.size
+    );
+
+    Some(BootGraph {
+        shisho_managed: true,
+        fault_probe_node: None,
+        uam_probe_node: None,
+    })
 }
 
 fn find_module<'a>(modules: &'a [BootModule], name: &str) -> Option<&'a BootModule> {
@@ -230,9 +264,7 @@ fn setup_m2_graph(
     );
 
     Some(BootGraph {
-        kbd_node,
-        router_node,
-        fb_node,
+        shisho_managed: false,
         fault_probe_node,
         uam_probe_node,
     })
@@ -244,7 +276,7 @@ extern "C" fn _start() -> ! {
     hal::disable_interrupts();
     hal::serial::init();
 
-    klog!("HON", "Tsundoku OS (Hon) M3 booting...");
+    klog!("HON", "Tsundoku OS (Hon) M4 booting...");
 
     if !BASE_REVISION.is_supported() {
         panic!("Unsupported Limine base revision");
@@ -384,7 +416,8 @@ extern "C" fn _start() -> ! {
     );
 
     let active_modules = &modules[..module_count];
-    let graph = setup_m2_graph(active_modules, primary_fb);
+    let graph = setup_shisho_supervisor(active_modules)
+        .or_else(|| setup_m2_graph(active_modules, primary_fb));
 
     #[cfg(feature = "self-test")]
     selftest::run_all(graph, primary_fb);

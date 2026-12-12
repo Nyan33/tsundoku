@@ -141,7 +141,7 @@ fn handle_debug_log(ptr: u64, len: u64) -> i64 {
     let node_name = crate::sched::current_node_name();
     if let Ok(msg) = core::str::from_utf8(&buf[..n]) {
         crate::kprintln!("[USER:{node_name}] {msg}");
-        crate::ipc::observe_user_debug_log(node_name, msg);
+        crate::ipc::observe_user_debug_log(&node_name, msg);
     }
     0
 }
