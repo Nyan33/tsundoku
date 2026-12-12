@@ -91,13 +91,17 @@ See [docs/ROADMAP.md](docs/ROADMAP.md) for concrete technical checklists and QEM
 | **M7** | Config Editor `Fude` *(✅)* | `nano`-style console TUI editor (`^O`/`^X`/`^W`/`^K`/`^U`), UTF-8, `.satsu.toml` & `.yomi` highlighting over `BunkoFS`. |
 | **M7.5** | Modern Kernel, macOS QoS & Multi-Core SMP *(✅)* | Full-screen `Fude` + QEMU `zoom-to-fit`, CMOS RTC (`date`), `dmesg`, `RDRAND`, CPUID `fastfetch`, 4-tier `NodeQos` + App Nap (`top`, `qos`, `pause`/`resume`, `kill`), `Shisho` watchdog, Limine SMP (`-smp 2`, per-CPU GDT/TSS/SYSCALL/LAPIC + IPI TLB shootdown), LTO `--release`. |
 | **M7.8** | Human-Centric `BunkoFS v2` *(✅)* | 128 KiB Ring 3 LRU block cache, Zero-Copy long-path RPCs, `/home/user/{Documents,Scripts,Trash}`, safe `rm` → `/Trash`, `trash`/`restore`, `tree`, `find`, `du`, `rm -r`. |
-| **M8** | Networking & Internet (`nic-virtio` + `smoltcp`) *(✅)* | Ring 3 `VirtIO-Net` driver (`NET_PACKET_V1`), `#![no_std]` `smoltcp` TCP/IP stack (`DHCP`, `ICMP`, `DNS`, `TCP`), `ip`/`ping`/`dns`/`curl` before GUI. |
-| **M9** | **First GUI (`Byobu` + `Sumi`)** | **M9a**: mouse/display drivers, Zero-Copy `Kami` surfaces, `Sumi` terminal. **M9b**: Leopard-inspired skeuomorphism, `Hondana` dock, configurable left/right rounded-triangle Japanese traffic-light buttons, Patchbay overlay. |
+| **M8** | Networking & Internet (`nic-virtio` + `smoltcp`) *(✅)* | Ring 3 `VirtIO-Net` driver (`NET_PACKET_V1`), `#![no_std]` `smoltcp` TCP/IP stack (`DHCP`, `ICMP`, `DNS`, `TCP`), streaming `ping`, `ip`/`dns`/`curl`. |
+| **M8.5** | Network Manager (`nmtui` & Custom DNS/Wi-Fi) *(✅)* | `#![no_std]` `nmtui` TUI, persistent `/.net.conf`, custom DNS override, static/DHCP profiles, `wifi` scan/connect. |
+| **M8.6** | Plug-and-Play Live ISO & Bare-Metal Hardening *(✅)* | Hybrid UEFI+BIOS `build-iso`, GitHub Actions nightly ISO & dual QEMU smoke tests, 4 MiB `blk-ram` + `BunkoFs::mount_or_format` Live mode, offline no-NIC boot, UART/IOAPIC/i8042 hardening. |
+| **M8.7** | **Real-Hardware Drivers & ACPI** *(Next)* | ACPI (`MADT`/`FADT` real poweroff/reboot & IRQ routing), Ring 3 **SATA/AHCI** (`blk-ahci`), **NVMe** (`blk-nvme`), and **Intel e1000** (`nic-e1000`) with automatic driver priority in `Shisho` — full VirtualBox/VMware/bare-metal support without VirtIO. |
+| **M8.8** | **Dynamic VMM 2.0, Input & Disk Installer** | Ring 3 dynamic `mmap` / demand paging (removing fixed 256 KiB heap limits for GUI), PS/2 mouse + `xHCI` USB HID prep, and `tsundoku-install` Live-ISO-to-disk installer. |
+| **M9** | **First GUI (`Byobu` + `Sumi`)** | **M9a**: Zero-Copy `Kami` surfaces, `Byobu` compositor, `Sumi` terminal. **M9b**: Leopard-inspired skeuomorphism, `Hondana` dock, configurable left/right rounded-triangle Japanese traffic-light buttons, Patchbay overlay. |
 | **M10–M11** | Linux ELF & 3D/Wine | `FOREIGN_ABI` + `LinuxPersonality` (M10); `VirtIO-GPU` Venus/Vulkan, Wayland bridge & Wine (M11). |
 
 ---
 
-## Quick Start (Current Stage: M8.5 — Ready for M9 GUI)
+## Quick Start (Current Stage: M8.6 — Next: M8.7 Real-Hardware Drivers & ACPI)
 
 ```powershell
 # Verify installed toolchain (Rust nightly, x86_64-unknown-none, QEMU/OVMF)

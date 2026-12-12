@@ -1,6 +1,6 @@
-# Roadmap Tsundoku OS: от 64-битного ядра до первого GUI (M0 → M8)
+# Roadmap Tsundoku OS: от 64-битного ядра и реального железа до первого GUI (M0 → M9+)
 
-Этот документ — подробная инженерная дорожная карта **Tsundoku OS** от текущего фундамента (**M0**) до первого интерактивного графического рабочего стола с окнами, терминалом, файловой системой, текстовым редактором, шеллом и визуальным редактором графа (**M8**), плюс краткий горизонт дальнейшего развития (**M9–M11**).
+Этот документ — подробная инженерная дорожная карта **Tsundoku OS** от фундамента (**M0**) через зрелое 64-битное ядро, многоядерность, сеть и полную независимость от QEMU (**M7.5–M8.8**) до первого интерактивного графического рабочего стола с окнами, терминалом, файловой системой, текстовым редактором, шеллом и визуальным редактором графа (**M9**), плюс горизонт дальнейшего развития (**M10–M11**).
 
 Каждый этап спроектирован так, чтобы:
 - строиться **исключительно на 64-битных процессорах** с первого дня без legacy-костылей;
@@ -63,25 +63,30 @@ flowchart TD
     M5["M5: PCI, blk-virtio и базовая 64-битная ФС BunkoFS (Выполнено)"]
     M6["M6: Графовый bash-подобный шелл Yomi (Выполнено)"]
     M7["M7: Редактор конфигов Fude (в стиле nano) (Выполнено)"]
-    M75["M7.5: Современное ядро, macOS QoS/Activity Monitor, RTC, dmesg, RNG и SMP"]
-    M78["M7.8: Человекоцентричная BunkoFS v2 (home/trash/apps, LRU-кэш, tree/find/du)"]
-    M8["M8: Сетевой стек и Интернет ДО GUI (nic-virtio + smoltcp + ping/dns/curl)"]
+    M75["M7.5: Современное ядро, macOS QoS/Activity Monitor, RTC, dmesg, RNG и SMP (Выполнено)"]
+    M78["M7.8: Человекоцентричная BunkoFS v2 — home/trash/apps, LRU-кэш, tree/find/du (Выполнено)"]
+    M8["M8: Сетевой стек и Интернет ДО GUI — nic-virtio + smoltcp + ping/dns/curl (Выполнено)"]
+    M85["M8.5: Менеджер сети nmtui, конфиги /.net.conf, кастомный DNS и Wi-Fi (Выполнено)"]
+    M86["M8.6: Автономный Live ISO, CI-раннер, RAM-диск fallback и закалка ядра (Выполнено)"]
+    M87["M8.7: Реальное железо и ACPI — AHCI/NVMe, Intel e1000, MADT/FADT poweroff"]
+    M88["M8.8: VMM 2.0 (динамический mmap/demand paging), xHCI/PS2 ввод и установщик на диск"]
     M9["M9: Первый GUI — композитор Byobu, листы Kami, терминал Sumi и Patchbay"]
     M10["M10: FOREIGN_ABI и LinuxPersonality (ELF, CoW fork, futex)"]
     M11["M11: VirtIO-GPU Venus (Vulkan), Wayland-мост и Wine"]
 
     M0 --> M1 --> M2 --> M3 --> M4
-    M4 --> M5 --> M6 --> M7 --> M75 --> M78 --> M8 --> M9
+    M4 --> M5 --> M6 --> M7 --> M75 --> M78 --> M8 --> M85 --> M86 --> M87 --> M88 --> M9
     M3 --> M10
     M78 --> M10
     M8 --> M10
+    M88 --> M10
     M9 --> M11
     M10 --> M11
 ```
 
 ---
 
-## 4. Подробная декомпозиция этапов (M0 → M8)
+## 4. Подробная декомпозиция этапов (M0 → M9)
 
 ---
 
@@ -292,8 +297,67 @@ flowchart TD
 - **Крейты и модули**:
   - `nodes/nic-virtio`: Ring 3 драйвер `VirtIO-Net PCI` поверх `IoPortCap(BAR0)` + `DmaCap`, передача Ethernet-фреймов через Zero-Copy `PAGE_TRANSFER` (`schema::NET_PACKET_V1`).
   - `nodes/net-stack`: Ring 3 TCP/IP-стек на `#![no_std]` **`smoltcp`** (Ethernet, ARP, DHCP, IPv4, ICMP, DNS, TCP/UDP, схема `schema::NET_RPC_V1`).
-  - Команды в `Yomi`: `ip`/`ifconfig`, `ping <host>`, `dns <domain>`, `curl <http://...>` (реальный HTTP GET из QEMU user-net).
+  - Команды в `Yomi`: `ip`/`ifconfig`, `ping <host>` (потоковый вывод по пакетам с реальным RTT), `dns <domain>`, `curl <http://...>` (реальный HTTP GET).
   - Интеграция с Patchbay: новые узлы по умолчанию изолированы от сети; инспектор `Kagami` может врезаться в `NET_PACKET_V1` как встроенный Wireshark.
+
+---
+
+### Этап M8.5 — Менеджер сети `nmtui`, конфиги и кастомные DNS *(Выполнено ✅)*
+
+- **Цель**: дать пользователю удобное управление сетью через конфиги и интерактивный TUI до появления GUI.
+- **Крейты и модули**:
+  - `crates/tsundoku-nmtui`: `#![no_std]` интерактивный TUI-менеджер сети (`nmtui`) + парсер/сериализатор `/.net.conf` на `BunkoFS`.
+  - Автоприменение сохранённой конфигурации сети при загрузке (`DHCP` / `Static IPv4`, кастомные DNS-серверы, Wi-Fi-профили).
+  - Команды в `Yomi`: `nmtui`, `dns show|set|auto`, `wifi scan|connect|disconnect|status`, `netctl`.
+
+---
+
+### Этап M8.6 — Автономный Live ISO, CI-раннер и отказоустойчивая загрузка *(Выполнено ✅)*
+
+- **Цель**: гарантировать, что Tsundoku OS можно просто вставить в VirtualBox / VMware / QEMU одним файлом `.iso` без привязанного `bunko.img` и без обязательных VirtIO-устройств — система никогда не должна падать из-за отсутствия конкретного эмулируемого железа.
+- **Что реализовано**:
+  - **Сборка гибридного UEFI+BIOS ISO**: `cargo xtask build-iso --release` (Limine `v9.x-binary` + `xorriso` + `limine bios-install`) и GitHub Actions раннер [`.github/workflows/build-iso.yml`](../.github/workflows/build-iso.yml) с автопубликацией релизов (`nightly` на `main` и релизы по тегам `v*`).
+  - **Автоматический fallback диска (Live Mode)**: при отсутствии `VirtIO-Blk` супервизор `Shisho` автоматически поднимает `blk-ram` (4 МиБ RAM-диск), а `bunko-fs` вызывает `BunkoFs::mount_or_format` и сам форматирует и наполняет файловую систему стартовыми папками и файлами.
+  - **Грациозный офлайн-режим**: при отсутствии `VirtIO-Net` система не паникует, а аккуратно пропускает сетевые узлы и загружается в интерактивный шелл `Yomi`.
+  - **Закалка ядра под VirtualBox и реальное железо**: детекция отсутствующего COM1 UART (`LSR == 0xFF` + лимит ожидания TX, без зависания при выводе логов), маршрутизация IOAPIC IRQ1 на реальный BSP LAPIC ID, сброс буфера контроллера i8042 при старте `kbd-ps2`.
+  - **Двойной CI smoke-тест**: проверка в QEMU как полной конфигурации (`bunko.img` + `VirtIO-Net` + SMP), так и чистого VirtualBox-режима (`-smp 1`, без диска, `-nic none`).
+
+---
+
+### Этап M8.7 — Реальное железо и ACPI (независимость от QEMU VirtIO) *(Следующий этап)*
+
+- **Цель**: убрать зависимость персистентного хранения и сети от QEMU-специфичных VirtIO-устройств — чтобы ОС сохраняла данные на реальные диски и выходила в интернет в VirtualBox, VMware и на настоящем железе «из коробки».
+- **Крейты и модули**:
+  - **ACPI (`crates/tsundoku-kernel/src/arch/x86_64/acpi.rs`)**:
+    - разбор `RSDP` / `XSDT` (из Limine `RsdpRequest`), `MADT` (реальные адреса IOAPIC и таблица Interrupt Source Overrides для корректных IRQ на любом железе) и `FADT`;
+    - настоящее аппаратное выключение (`ACPI S5 poweroff`) и перезагрузка (`FADT reset` / i8042 / triple-fault fallback) вместо QEMU-only `isa-debug-exit`.
+  - **Реальные Ring 3 драйверы хранилища (поверх `MmioCap` + `DmaCap` + `BLK_IO_V1`)**:
+    - `nodes/blk-ahci` — драйвер **SATA/AHCI** (стандарт для VirtualBox, VMware и большинства ПК);
+    - `nodes/blk-nvme` — драйвер **NVMe PCIe** (современные ноутбуки, серверы и QEMU `-device nvme`);
+    - умный автовыбор в `Shisho` по приоритету железа: `blk-nvme` → `blk-ahci` → `blk-virtio` → `blk-ram` (Live fallback), плюс отображение реального активного драйвера в `lsblk` и `fastfetch`.
+  - **Реальный Ring 3 сетевой драйвер Intel e1000 (`nodes/nic-e1000`)**:
+    - драйвер **Intel PRO/1000 (82540EM / e1000)** поверх `MmioCap` + `DmaCap` + `NET_PACKET_V1` — стандартная сетевая карта VirtualBox/VMware по умолчанию;
+    - автовыбор в `Shisho`: `nic-virtio` → `nic-e1000` → offline mode (без правки конфигов пользователем).
+- **Definition of Done (QEMU-оракул)**:
+  - Headless QEMU тест с `-device ahci` + `-device ide-hd` (без `virtio-blk`) и `-device e1000` (без `virtio-net`): система монтирует `BunkoFS` через `blk-ahci`, получает IP по DHCP и проходит `ping` через `nic-e1000`, а `poweroff` корректно выключает VM через ACPI.
+
+---
+
+### Этап M8.8 — Динамическая память (VMM 2.0), ввод и установщик на диск *(Финал фундамента ДО GUI)*
+
+- **Цель**: закрыть системные ограничения ядра, которые критичны для графических приложений, больших файлов и полноценной установки ОС с Live ISO на диск.
+- **Крейты и модули**:
+  - **Динамическая виртуальная память Ring 3 (`mmap` / `munmap` / Demand Paging)**:
+    - снятие жёсткого ограничения статического `.bss`-хипа (сейчас 256 КБ в `yomi` и `net-stack`): узел запрашивает анонимные страницы памяти у `Hon` (с учётом квот и строгим W^X), а страницы физически выделяются по `#PF` (Demand Paging) и освобождаются при смерти узла;
+    - необходимая база для 2D-буферов `Kami` (4–16 МиБ на окно в HiDPI), растеризации шрифтов TrueType и будущих приложений/браузера.
+  - **Готовый стек ввода для реальных ПК**:
+    - объединённый `nodes/i8042-input` (клавиатура IRQ1 + мышь IRQ12 в одном узле без гонок за порт `0x60`);
+    - задел под **USB xHCI (`nodes/usb-xhci`)** для USB-клавиатур/мышей на современных ноутбуках и в VirtualBox EFI.
+  - **Установщик системы (`tsundoku-install`)**:
+    - консольная команда в `Yomi`, позволяющая с загруженного Live ISO разметить целевой диск (`AHCI`/`NVMe`/`VirtIO`: GPT + FAT32 ESP с Limine + раздел `BunkoFS`), скопировать систему и перезагрузиться уже с установленного диска.
+- **Definition of Done (QEMU-оракул)**:
+  - Тест динамического выделения >8 МиБ памяти в Ring 3 узле с проверкой возврата всех фреймов в PMM после завершения узла;
+  - Тест `tsundoku-install` на пустой AHCI/VirtIO диск с последующей загрузкой без ISO.
 
 ---
 
@@ -366,17 +430,19 @@ flowchart TD
 
 ---
 
-## 6. Целевая структура репозитория к этапу M8
+## 6. Целевая структура репозитория к этапу M9
 
 ```text
 tsundoku/
+├── .github/workflows/
+│   └── build-iso.yml           # CI-раннер: тесты, clippy, SMP-оракул, Live ISO и релизы
 ├── Cargo.toml                  # Корневой workspace (crates/*, nodes/*, xtask)
 ├── rust-toolchain.toml
 ├── docs/
 │   ├── ARCHITECTURE.md
 │   ├── TECH_STACK.md
 │   ├── DEV_SETUP.md
-│   └── ROADMAP.md              # Этот документ (M0 → M8+)
+│   └── ROADMAP.md              # Этот документ (M0 → M9+)
 ├── configs/
 │   ├── boot.satsu.toml         # Декларативная топология узлов и профили по умолчанию
 │   └── byobu.satsu.toml        # Настройки композитора (window_controls = "left" | "right", тема, Dock)
@@ -384,24 +450,33 @@ tsundoku/
 │   └── shiori.h                # C/C++/Zig-совместимый заголовок ABI Shiori (M2+)
 ├── crates/
 │   ├── tsundoku-abi/           # Shiori: MsgSlot, PortRing, ControlPage, схемы (M0+)
+│   ├── tsundoku-satsu/         # Парсер *.satsu.toml топологии (M4+)
+│   ├── tsundoku-bunkofs/       # 64-битный движок ФС BunkoFS v2 (M5–M8.6)
 │   ├── tsundoku-node/          # Shiori runtime для userspace-узлов (M0+)
-│   ├── tsundoku-tui/           # Общая TUI-библиотека для Yomi и Fude (M7)
-│   ├── tsundoku-gfx/           # 2D-графика и шрифты для Kami/Byobu/Sumi (M8)
-│   └── tsundoku-kernel/        # Hon: 64-битное Ring 0 микроядро (M0+)
+│   ├── tsundoku-tui/           # Общая TUI-библиотека для Fude и nmtui (M7+)
+│   ├── tsundoku-fude/          # Движок редактора Fude (M7)
+│   ├── tsundoku-nmtui/         # Менеджер сети nmtui и конфиги /.net.conf (M8.5)
+│   ├── tsundoku-yomi/          # Движок шелла Yomi + SHA-256 auth (M6–M8.5)
+│   ├── tsundoku-gfx/           # 2D-графика и шрифты для Kami/Byobu/Sumi (M9)
+│   └── tsundoku-kernel/        # Hon: 64-битное Ring 0 микроядро (M0–M8.8)
 ├── nodes/
-│   ├── shisho/                 # Библиотекарь: супервизор графа и hot-swap (M4)
+│   ├── shisho/                 # Библиотекарь: супервизор графа, watchdog, hot-swap, fallback (M4–M8.7)
 │   ├── kagami/                 # Зеркало: Wiretap / Tee и record/replay (M4)
-│   ├── i8042-input/            # PS/2 клавиатура и мышь (M2 -> M8)
-│   ├── router-demo/            # Ранний учебный маршрутизатор (M2–M3)
-│   ├── fb-console/             # Ранняя текстовая консоль на LFB (M2–M7)
+│   ├── kbd-ps2/                # PS/2 клавиатура (M2–M8.6; расширится до i8042-input в M8.8)
+│   ├── fb-console/             # Текстовая ANSI/VT консоль на LFB (M2–M8.8)
 │   ├── pci-bus/                # Сканирование PCI-устройств (M5)
 │   ├── blk-virtio/             # Драйвер VirtIO-Blk (M5)
-│   ├── blk-ram/                # RAM-диск для тестов (M5)
-│   ├── bunko-fs/               # Базовая 64-битная ФС BunkoFS (M5)
-│   ├── yomi/                   # Bash-подобный шелл с командами Patchbay (M6)
+│   ├── blk-ahci/               # Драйвер SATA/AHCI для VirtualBox/ПК (M8.7)
+│   ├── blk-nvme/               # Драйвер NVMe PCIe для современных ПК (M8.7)
+│   ├── blk-ram/                # 4 МиБ Live RAM-диск fallback (M5–M8.6)
+│   ├── bunko-fs/               # 64-битная ФС BunkoFS v2 с auto-format и LRU (M5–M8.6)
+│   ├── nic-virtio/             # Драйвер VirtIO-Net (M8)
+│   ├── nic-e1000/              # Драйвер Intel PRO/1000 e1000 для VirtualBox/ПК (M8.7)
+│   ├── net-stack/              # TCP/IP стек на smoltcp + DNS/Wi-Fi (M8–M8.5)
+│   ├── yomi/                   # Многопользовательский шелл с Patchbay и nmtui (M6–M8.8)
 │   ├── fude/                   # Редактор конфигов и текста в стиле nano (M7)
-│   ├── display-fb/             # Драйвер вывода на LFB / VirtIO-GPU 2D (M8)
-│   ├── byobu/                  # Графический композитор + оверлей Patchbay (M8)
-│   └── sumi/                   # Оконный терминал под Byobu (M8)
-└── xtask/                      # Сборка ядра/узлов, mkfs-bunko, UEFI ESP, QEMU-оракул
+│   ├── display-fb/             # Драйвер вывода на LFB / VirtIO-GPU 2D (M9)
+│   ├── byobu/                  # Графический композитор + оверлей Patchbay (M9)
+│   └── sumi/                   # Оконный терминал под Byobu (M9)
+└── xtask/                      # Сборка ядра/узлов, mkfs-bunko, build-iso, UEFI ESP, QEMU-оракул
 ```
