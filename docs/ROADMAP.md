@@ -58,7 +58,7 @@ flowchart TD
     M0["M0: Фундамент, ABI и сборка ELF64 (Выполнено)"]
     M1["M1: QEMU-оракул, HAL, PMM/VMM и Heap (Выполнено)"]
     M2["M2: Ring 3, sys_sync, PortRing и 3-узловой прототип (Выполнено)"]
-    M3["M3: Move-семантика в MMU — Zero-Copy Page Transfer"]
+    M3["M3: Move-семантика в MMU — Zero-Copy Page Transfer (Выполнено)"]
     M4["M4: Библиотекарь Shisho, Satsu-профили, Hot-Swap и Kagami"]
     M5["M5: PCI, blk-virtio и базовая 64-битная ФС BunkoFS"]
     M6["M6: Графовый bash-подобный шелл Yomi"]
@@ -149,7 +149,7 @@ flowchart TD
 
 ---
 
-### Этап M3 — Move-семантика в MMU (Zero-Copy Page Transfer)
+### Этап M3 — Move-семантика в MMU (Zero-Copy Page Transfer) *(Выполнено ✅)*
 
 - **Цель**: реализовать главное архитектурное отличие Tsundoku OS — аппаратный перенос владения страницами памяти через `PAGE_TRANSFER` без копирования байтов.
 - **Крейты и модули**:

@@ -8,6 +8,7 @@ members = [
     "nodes/router-demo",
     "nodes/fb-console",
     "nodes/fault-probe",
+    "nodes/uam-probe",
     "xtask",
 ]
 default-members = [

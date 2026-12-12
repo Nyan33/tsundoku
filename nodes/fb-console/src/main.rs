@@ -3,17 +3,18 @@
 
 //! Ring 3 linear framebuffer console node (`fb-console`).
 //!
-//! Receives `CONSOLE_TEXT_V1` chunks on slot 0 and renders them into the
-//! Limine LFB mapped via `MmioCap` (`ControlPage.fb`) with an 8x16 bitmap font,
-//! cursor, and vertical scrolling.
+//! - Slot 0 (in):  `CONSOLE_TEXT_V1` from `router-demo`
+//! - Slot 1 (in):  `FRAMEBUFFER_V1` Zero-Copy 64 KiB banner from `router-demo`
+//! - Slot 2 (out): `FRAMEBUFFER_V1` Zero-Copy ping-pong return to `router-demo`
+//! - Slot 3 (in):  optional `FRAMEBUFFER_V1` from `uam-probe` (M3 fail-fast oracle)
 
 mod font;
 
 use core::panic::PanicInfo;
 
 use tsundoku_node::{
-    ConsoleTextChunk, ControlPage, ControlPageClient, FramebufferMeta, NodeLoop, WaitMask,
-    sys_debug_log,
+    BannerFrameMeta, ConsoleTextChunk, ControlPage, ControlPageClient, FramebufferMeta, NodeLoop,
+    PagePerms, WaitMask, recv_pages, schema, send_pages, sys_debug_log,
 };
 
 const CELL_W: u32 = 8;
@@ -21,10 +22,19 @@ const CELL_H: u32 = 16;
 const MARGIN_X: u32 = 16;
 const MARGIN_Y: u32 = 16;
 
-// Tsundoku palette: Ai-iro indigo background, Washi warm text, Ao-shingo cursor.
 const BG_COLOR: u32 = 0x001E_2D40;
 const FG_COLOR: u32 = 0x00F2_ECE1;
 const CURSOR_COLOR: u32 = 0x0000_A59B;
+const UAM_MAGIC_TAG: u64 = 0x5453_554E_444F_4B55;
+
+fn fnv1a_32(data: &[u8]) -> u32 {
+    let mut hash: u32 = 0x811C_9DC5;
+    for &b in data {
+        hash ^= u32::from(b);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    hash
+}
 
 struct FbConsole {
     fb: Option<FramebufferMeta>,
@@ -76,6 +86,22 @@ impl FbConsole {
         // SAFETY: Bounds checked against `fb.size` inside our Ring 3 mapped `MmioCap`.
         unsafe {
             ptr.write_volatile(color);
+        }
+    }
+
+    fn blit_banner_top_right(&self, pixels: &[u32], width: u32, height: u32) {
+        let Some(fb) = self.fb else {
+            return;
+        };
+        let dst_x0 = fb.width.saturating_sub(width + MARGIN_X);
+        let dst_y0 = MARGIN_Y;
+        for y in 0..height {
+            for x in 0..width {
+                let idx = (y * width + x) as usize;
+                if let Some(&px) = pixels.get(idx) {
+                    self.put_pixel(dst_x0 + x, dst_y0 + y, px);
+                }
+            }
         }
     }
 
@@ -198,11 +224,21 @@ impl FbConsole {
 pub extern "C" fn _start(cp_ptr: *const ControlPage) -> ! {
     let client = unsafe { ControlPageClient::from_raw(cp_ptr) }.expect("valid ControlPage");
     let mut text_in = client.open_reader(0).expect("ConsoleText input on slot 0");
-    let mut console = FbConsole::new(client.framebuffer());
+    let mut banner_in = client.open_reader(1);
+    let mut banner_return_out = client.open_writer(2);
+    let mut uam_in = client.open_reader(3);
 
+    let mut console = FbConsole::new(client.framebuffer());
     sys_debug_log("fb-console ready");
 
-    let wait_mask = WaitMask::bit(0).unwrap();
+    let mut wait_mask = WaitMask::bit(0).unwrap();
+    if banner_in.is_some() {
+        wait_mask = wait_mask.union(WaitMask::bit(1).unwrap());
+    }
+    if uam_in.is_some() {
+        wait_mask = wait_mask.union(WaitMask::bit(3).unwrap());
+    }
+
     let node_loop = NodeLoop::new(64);
 
     loop {
@@ -215,7 +251,75 @@ pub extern "C" fn _start(cp_ptr: *const ControlPage) -> ! {
             }
         }
 
-        let _ = node_loop.wait_or_poll(&client, wait_mask, u64::MAX, || text_in.available() > 0);
+        // Zero-Copy 64 KiB banner receive + blit + ping-pong ownership return to `router-demo`.
+        if let Some(bin) = banner_in.as_mut() {
+            while let Ok((span, desc)) = recv_pages(bin) {
+                let meta = BannerFrameMeta::from_bytes(&desc.inline_meta);
+                let ok = unsafe {
+                    let bytes = span.as_slice();
+                    let actual = fnv1a_32(bytes);
+                    if actual == meta.checksum && meta.width == 256 && meta.height == 64 {
+                        let pixels = core::slice::from_raw_parts(
+                            bytes.as_ptr() as *const u32,
+                            (meta.width * meta.height) as usize,
+                        );
+                        console.blit_banner_top_right(pixels, meta.width, meta.height);
+                        true
+                    } else {
+                        false
+                    }
+                };
+
+                if ok {
+                    sys_debug_log("M3_ZC_TRANSFER_OK");
+                }
+
+                if let Some(ret_out) = banner_return_out.as_mut() {
+                    let _ = send_pages(
+                        &client,
+                        ret_out,
+                        2,
+                        schema::FRAMEBUFFER_V1,
+                        span,
+                        0,
+                        PagePerms::READ | PagePerms::WRITE,
+                        &meta.to_bytes(),
+                    );
+                }
+            }
+        }
+
+        // M3 Use-After-Move receiver integrity check (16 pages from `uam-probe`).
+        if let Some(uin) = uam_in.as_mut() {
+            while let Ok((span, desc)) = recv_pages(uin) {
+                let meta = BannerFrameMeta::from_bytes(&desc.inline_meta);
+                let intact = unsafe {
+                    let bytes = span.as_slice();
+                    let mut tags_ok = span.page_count == 16 && fnv1a_32(bytes) == meta.checksum;
+                    for page in 0..16usize {
+                        let base = page * 4096;
+                        let mut tag_bytes = [0u8; 8];
+                        tag_bytes.copy_from_slice(&bytes[base..base + 8]);
+                        let expected = UAM_MAGIC_TAG ^ (page as u64);
+                        if u64::from_le_bytes(tag_bytes) != expected {
+                            tags_ok = false;
+                            break;
+                        }
+                    }
+                    tags_ok
+                };
+
+                if intact {
+                    sys_debug_log("M3_UAM_RECEIVER_INTACT");
+                }
+            }
+        }
+
+        let _ = node_loop.wait_or_poll(&client, wait_mask, u64::MAX, || {
+            text_in.available() > 0
+                || banner_in.as_ref().is_some_and(|r| r.available() > 0)
+                || uam_in.as_ref().is_some_and(|r| r.available() > 0)
+        });
     }
 }
 

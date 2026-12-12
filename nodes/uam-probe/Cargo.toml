@@ -1,0 +1,10 @@
+[package]
+name = "uam-probe"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "M3 fail-fast Use-After-Move #PF test probe for Zero-Copy PAGE_TRANSFER"
+
+[dependencies]
+tsundoku-node.workspace = true

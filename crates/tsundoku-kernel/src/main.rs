@@ -138,6 +138,7 @@ pub struct BootGraph {
     #[allow(dead_code)]
     pub fb_node: NodeId,
     pub fault_probe_node: Option<NodeId>,
+    pub uam_probe_node: Option<NodeId>,
 }
 
 fn find_module<'a>(modules: &'a [BootModule], name: &str) -> Option<&'a BootModule> {
@@ -188,14 +189,41 @@ fn setup_m2_graph(
     ipc::bind_port(console_port, fb_node, 0, PortDirection::Input)
         .expect("bind console_port -> fb-console");
 
+    // M3 Zero-Copy ping-pong ports: router-demo[2] -> fb-console[1] and fb-console[2] -> router-demo[3]
+    let fb_fwd_port =
+        ipc::create_port(schema::FRAMEBUFFER_V1, None).expect("create FRAMEBUFFER fwd port");
+    ipc::bind_port(fb_fwd_port, router_node, 2, PortDirection::Output)
+        .expect("bind router-demo -> fb_fwd_port");
+    ipc::bind_port(fb_fwd_port, fb_node, 1, PortDirection::Input)
+        .expect("bind fb_fwd_port -> fb-console");
+
+    let fb_ret_port =
+        ipc::create_port(schema::FRAMEBUFFER_V1, None).expect("create FRAMEBUFFER ret port");
+    ipc::bind_port(fb_ret_port, fb_node, 2, PortDirection::Output)
+        .expect("bind fb-console -> fb_ret_port");
+    ipc::bind_port(fb_ret_port, router_node, 3, PortDirection::Input)
+        .expect("bind fb_ret_port -> router-demo");
+
     let fault_probe_node = find_module(modules, "fault-probe").map(|m| {
         sched::spawn_user_node("fault-probe", m.as_bytes(), &[], None)
             .expect("spawn fault-probe failed")
     });
 
+    let uam_probe_node = find_module(modules, "uam-probe").map(|m| {
+        let node = sched::spawn_user_node("uam-probe", m.as_bytes(), &[], None)
+            .expect("spawn uam-probe failed");
+        let uam_port =
+            ipc::create_port(schema::FRAMEBUFFER_V1, None).expect("create UAM test port");
+        ipc::bind_port(uam_port, node, 0, PortDirection::Output)
+            .expect("bind uam-probe -> uam_port");
+        ipc::bind_port(uam_port, fb_node, 3, PortDirection::Input)
+            .expect("bind uam_port -> fb-console");
+        node
+    });
+
     klog!(
         "GRAPH",
-        "Wired M2 Ring 3 graph: IRQ1 -> kbd-ps2({}) -> router-demo({}) -> fb-console({})",
+        "Wired M3 Ring 3 graph: IRQ1 -> kbd-ps2({}) -> router-demo({}) <-> fb-console({})",
         kbd_node.0,
         router_node.0,
         fb_node.0
@@ -206,6 +234,7 @@ fn setup_m2_graph(
         router_node,
         fb_node,
         fault_probe_node,
+        uam_probe_node,
     })
 }
 
@@ -215,7 +244,7 @@ extern "C" fn _start() -> ! {
     hal::disable_interrupts();
     hal::serial::init();
 
-    klog!("HON", "Tsundoku OS (Hon) M2 booting...");
+    klog!("HON", "Tsundoku OS (Hon) M3 booting...");
 
     if !BASE_REVISION.is_supported() {
         panic!("Unsupported Limine base revision");

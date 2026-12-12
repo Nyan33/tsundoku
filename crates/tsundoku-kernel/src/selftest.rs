@@ -221,6 +221,54 @@ fn test_m2_ring3_graph(graph: BootGraph, primary_fb: Option<BootFramebuffer>) {
         );
     }
 
+    // M3 Zero-Copy 64 KiB banner transfer + ping-pong ownership return verification.
+    let zc_start = apic::ticks();
+    while !ipc::ORACLE_ZC_TRANSFER_VERIFIED.load(Ordering::SeqCst)
+        || !ipc::ORACLE_PINGPONG_VERIFIED.load(Ordering::SeqCst)
+    {
+        if apic::ticks() - zc_start > 300 {
+            panic!("Timed out waiting for M3 Zero-Copy PAGE_TRANSFER ping-pong");
+        }
+        sched::yield_now();
+        hal::halt();
+    }
+    let pages_moved = ipc::TOTAL_PAGES_TRANSFERRED.load(Ordering::Relaxed);
+    assert!(
+        pages_moved >= 32,
+        "Expected >= 32 moved pages (16 fwd + 16 return), got {pages_moved}"
+    );
+    crate::klog!(
+        "TEST",
+        "Zero-Copy MMU Move verified ({} total 4 KiB pages moved with 0 kernel memcpy)",
+        pages_moved
+    );
+    crate::kprintln!("[TEST] PASS: m3_zerocopy_pingpong");
+
+    // M3 fail-fast negative test: `uam-probe` must be killed on #PF on sender use-after-move,
+    // its remaining 16 unmoved pages reclaimed, and all 16 moved pages intact at `fb-console`.
+    if let Some(uam_node) = graph.uam_probe_node {
+        let uam_start = apic::ticks();
+        while !sched::is_node_dead(uam_node)
+            || !ipc::ORACLE_UAM_RECEIVER_INTACT.load(Ordering::SeqCst)
+        {
+            if apic::ticks() - uam_start > 300 {
+                panic!(
+                    "Timed out waiting for M3 uam-probe #PF kill (dead={}) and receiver integrity (intact={})",
+                    sched::is_node_dead(uam_node),
+                    ipc::ORACLE_UAM_RECEIVER_INTACT.load(Ordering::SeqCst)
+                );
+            }
+            sched::yield_now();
+            hal::halt();
+        }
+        let reclaimed = ipc::ORACLE_UAM_RECLAIMED_FRAMES.load(Ordering::SeqCst);
+        assert_eq!(
+            reclaimed, 16,
+            "Expected exactly 16 remaining owned frames reclaimed from dead uam-probe, got {reclaimed}"
+        );
+        crate::kprintln!("[TEST] PASS: m3_use_after_move_pf");
+    }
+
     sched::set_active(false);
     hal::disable_interrupts();
     crate::kprintln!("[TEST] PASS: m2_ring3_pipeline");

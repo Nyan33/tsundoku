@@ -15,7 +15,13 @@ const QEMU_TEST_TIMEOUT: Duration = Duration::from_secs(30);
 const QEMU_EXIT_SUCCESS_CODE: i32 = 33; // (0x10 << 1) | 1
 
 const CORE_NODES: &[&str] = &["kbd-ps2", "router-demo", "fb-console"];
-const TEST_NODES: &[&str] = &["kbd-ps2", "router-demo", "fb-console", "fault-probe"];
+const TEST_NODES: &[&str] = &[
+    "kbd-ps2",
+    "router-demo",
+    "fb-console",
+    "fault-probe",
+    "uam-probe",
+];
 
 const REQUIRED_TEST_MARKERS: &[&str] = &[
     "[TEST] PASS: pmm",
@@ -25,6 +31,8 @@ const REQUIRED_TEST_MARKERS: &[&str] = &[
     "[TEST] PASS: apic_timer",
     "[TEST] PASS: m2_sys_sync_timeout",
     "[TEST] PASS: m2_ioport_isolation",
+    "[TEST] PASS: m3_zerocopy_pingpong",
+    "[TEST] PASS: m3_use_after_move_pf",
     "[TEST] PASS: m2_ring3_pipeline",
     "[TEST] ALL PASSED",
 ];
@@ -419,7 +427,7 @@ fn cmd_test(args: &[String]) -> ExitCode {
         }
     };
 
-    println!("[INFO] Running headless QEMU M1+M2 self-test oracle (timeout 30s)...");
+    println!("[INFO] Running headless QEMU M1–M3 self-test oracle (timeout 30s)...");
     let outcome = match run_qemu(&root, &esp_dir, QemuMode::Test, QEMU_TEST_TIMEOUT) {
         Ok(o) => o,
         Err(msg) => {
@@ -469,7 +477,7 @@ fn cmd_test(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    println!("[OK] QEMU oracle verified all M1+M2 Ring 0 & Ring 3 self-tests!");
+    println!("[OK] QEMU oracle verified all M1–M3 Ring 0 & Ring 3 Zero-Copy self-tests!");
     ExitCode::SUCCESS
 }
 
