@@ -165,7 +165,7 @@ jobs:
           fi
           echo "[OK] Bootable ISO verified in QEMU (UEFI + 2-core SMP + BunkoFS + DHCP + Yomi)"
 
-      - name: Smoke-test pure Live ISO boot (VirtualBox-style: no disk, no NIC, 1 CPU)
+      - name: "Smoke-test pure Live ISO boot (VirtualBox-style: no disk, no NIC, 1 CPU)"
         run: |
           set -euo pipefail
           OVMF_CODE=""
