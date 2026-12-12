@@ -57,6 +57,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "fude"
+version = "0.1.0"
+dependencies = [
+ "linked_list_allocator",
+ "tsundoku-fude",
+ "tsundoku-node",
+ "tsundoku-tui",
+]
+
+[[package]]
 name = "kagami"
 version = "0.1.0"
 dependencies = [
@@ -162,6 +172,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "tsundoku-fude"
+version = "0.1.0"
+dependencies = [
+ "tsundoku-tui",
+]
+
+[[package]]
 name = "tsundoku-kernel"
 version = "0.1.0"
 dependencies = [
@@ -182,6 +199,13 @@ dependencies = [
 
 [[package]]
 name = "tsundoku-satsu"
+version = "0.1.0"
+dependencies = [
+ "tsundoku-abi",
+]
+
+[[package]]
+name = "tsundoku-tui"
 version = "0.1.0"
 dependencies = [
  "tsundoku-abi",
@@ -229,6 +253,8 @@ name = "yomi"
 version = "0.1.0"
 dependencies = [
  "linked_list_allocator",
+ "tsundoku-fude",
  "tsundoku-node",
+ "tsundoku-tui",
  "tsundoku-yomi",
 ]

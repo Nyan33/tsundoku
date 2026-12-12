@@ -36,6 +36,8 @@ tsundoku/
 │   ├── tsundoku-abi/          # Shiori: #![no_std] ABI contracts (MsgSlot, RingHeader, SchemaId, CONTROL_V1, BLK/FS)
 │   ├── tsundoku-satsu/        # Satsu: #![no_std] zero-alloc *.satsu.toml topology parser & validator
 │   ├── tsundoku-bunkofs/      # BunkoFS v1: #![no_std] 64-bit extent-based capability-isolated filesystem
+│   ├── tsundoku-tui/          # TUI: #![no_std] double-buffered minimal-diff ANSI/VT screen & key library
+│   ├── tsundoku-fude/         # Fude: #![no_std] nano-style text/config editor engine with syntax highlighting
 │   ├── tsundoku-yomi/         # Yomi: #![no_std] bash-like shell engine, line editor & Patchbay command parser
 │   ├── tsundoku-node/         # Shiori: #![no_std] userspace runtime, SPSC rings & sys_sync wrapper
 │   └── tsundoku-kernel/       # Hon: 64-bit Ring 0 kernel for Limine (x86_64-unknown-none)
@@ -48,7 +50,8 @@ tsundoku/
 │   ├── blk-virtio/            # Ring 3 VirtIO-Blk PCI driver (BAR0 IoPortCap + DmaCap + Zero-Copy BLK_IO_V1)
 │   ├── blk-ram/               # Ring 3 in-memory fallback block device (BLK_IO_V1)
 │   ├── bunko-fs/              # Ring 3 64-bit BunkoFS v1 server (FS_RPC_V1, FS_DELTA_V1, SubtreeCap)
-│   ├── yomi/                  # Ring 3 interactive graph shell (bash ergonomics + BunkoFS + Patchbay commands)
+│   ├── yomi/                  # Ring 3 interactive graph shell (bash ergonomics + BunkoFS + sysinfo + Patchbay)
+│   ├── fude/                  # Ring 3 nano-style config & text editor over BunkoFS (`Ctrl+O`/`Ctrl+X`/`Ctrl+W`)
 │   ├── kbd-ps2/               # Ring 3 PS/2 keyboard driver (IoPortCap 0x60/0x64 + IrqCap 1)
 │   ├── router-demo/           # Ring 3 M2/M3 KeyEvent -> ConsoleText + Zero-Copy 64 KiB banner router
 │   ├── fb-console/            # Ring 3 ANSI/VT linear framebuffer console (16-color SGR, CSI cursor, Zero-Copy blit)
@@ -83,19 +86,19 @@ See [docs/ROADMAP.md](docs/ROADMAP.md) for concrete technical checklists and QEM
 | **M4** | Librarian `Shisho` & `Kagami` *(✅)* | Graph supervisor `Shisho`, `*.satsu.toml` profiles, 5-phase live hot-swap, `Kagami` wiretap/tee & replay node. |
 | **M5** | Storage & 64-bit `BunkoFS` *(✅)* | PCI, `blk-virtio` / `blk-ram`, 64-bit `BunkoFS` (4 KiB blocks, extents, capability subtrees, `FsDelta` stream), `mkfs-bunko`. |
 | **M6** | Graph Shell `Yomi` *(✅)* | Bash-like ergonomics (history, `Tab`, variables, `*.yomi` scripts, redirections, coreutils) + native Patchbay commands (`wire`, `tap`, `swap`). |
-| **M7** | Config Editor `Fude` | `nano`-style console TUI editor (`^O`/`^X`/`^W`/`^K`/`^U`), UTF-8, `.satsu.toml` & `.yomi` highlighting over `BunkoFS`. |
+| **M7** | Config Editor `Fude` *(✅)* | `nano`-style console TUI editor (`^O`/`^X`/`^W`/`^K`/`^U`), UTF-8, `.satsu.toml` & `.yomi` highlighting over `BunkoFS`. |
 | **M8** | **First GUI (`Byobu` + `Sumi`)** | **M8a**: mouse/display drivers, Zero-Copy `Kami` surfaces, `Sumi` terminal. **M8b**: Leopard-inspired skeuomorphism, `Hondana` dock, configurable left/right rounded-triangle Japanese traffic-light buttons, Patchbay overlay. |
 | **M9–M11** | Networking, Linux ELF & 3D/Wine | `nic-virtio` + `smoltcp` (M9); `FOREIGN_ABI` + `LinuxPersonality` (M10); `VirtIO-GPU` Venus/Vulkan, Wayland bridge & Wine (M11). |
 
 ---
 
-## Quick Start (Current Stage: M6)
+## Quick Start (Current Stage: M7)
 
 ```powershell
 # Verify installed toolchain (Rust nightly, x86_64-unknown-none, QEMU/OVMF)
 cargo xtask check-env --require-qemu
 
-# Run host unit tests for ABI, Satsu parser, BunkoFS v1, Yomi shell, and SPSC/Zero-Copy helpers
+# Run host unit tests for ABI, Satsu, BunkoFS v1, TUI, Fude, Yomi, and SPSC/Zero-Copy helpers
 cargo test
 
 # Generate a populated 64-bit BunkoFS v1 disk image (`target/bunko.img`)
@@ -105,9 +108,9 @@ cargo xtask mkfs-bunko
 cargo xtask build-kernel
 cargo xtask build-nodes
 
-# Run headless QEMU M1–M6 self-test oracle (Ring 0, Shisho, Hot-Swap, Kagami, BunkoFS 256 KiB, Yomi scripts & Patchbay)
+# Run headless QEMU M1–M7 self-test oracle (Ring 0, Shisho, Hot-Swap, Kagami, BunkoFS, Yomi & Fude)
 cargo xtask test
 
-# Boot interactively in QEMU directly into the Yomi graph shell over BunkoFS v1
+# Boot interactively in QEMU directly into the Yomi graph shell + Fude editor over BunkoFS v1
 cargo xtask run
 ```

@@ -184,3 +184,27 @@ pub fn verify_image_file(
     }
     Ok(())
 }
+
+/// Opens an existing BunkoFS disk image and verifies that `path` contains `expected_substring`.
+pub fn verify_image_file_contains(
+    image_path: &Path,
+    path: &str,
+    expected_substring: &str,
+) -> Result<(), String> {
+    let dev = FileBlockDevice::open_existing(image_path)?;
+    let mut fs =
+        BunkoFs::mount(dev).map_err(|e| format!("failed to mount {}: {e:?}", image_path.display()))?;
+    let st = fs
+        .stat(SubtreeCap::ROOT_RW, path)
+        .map_err(|e| format!("stat {path} failed: {e:?}"))?;
+    let mut buf = vec![0u8; st.size as usize];
+    fs.read_inode_bytes(st.inode_id, 0, &mut buf)
+        .map_err(|e| format!("read {path} failed: {e:?}"))?;
+    let text = String::from_utf8_lossy(&buf);
+    if !text.contains(expected_substring) {
+        return Err(format!(
+            "persisted {path} missing expected text '{expected_substring}' (got: {text:?})"
+        ));
+    }
+    Ok(())
+}

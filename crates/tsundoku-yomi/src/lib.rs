@@ -18,10 +18,10 @@ use alloc::vec::Vec;
 /// Built-in commands used for `help` and `Tab` completion.
 pub const BUILTIN_COMMANDS: &[&str] = &[
     "alias", "cat", "cd", "clear", "cp", "df", "echo", "env", "export", "false", "fetch", "free",
-    "graph", "grep", "head", "help", "history", "ls", "lsblk", "lspci", "mkdir", "mv", "neofetch",
-    "nodes", "poweroff", "profile", "ps", "pwd", "reboot", "rm", "run", "source", "stat", "swap",
-    "sync", "sysinfo", "tap", "test", "touch", "true", "uname", "unset", "unwire", "uptime", "wc",
-    "wire",
+    "fude", "graph", "grep", "head", "help", "history", "ls", "lsblk", "lspci", "mkdir", "mv",
+    "nano", "neofetch", "nodes", "poweroff", "profile", "ps", "pwd", "reboot", "rm", "run",
+    "source", "stat", "swap", "sync", "sysinfo", "tap", "test", "touch", "true", "uname", "unset",
+    "unwire", "uptime", "wc", "wire",
 ];
 
 /// Host environment abstraction implemented by Ring 3 `nodes/yomi` (over `BunkoFS` + `Shisho`
@@ -40,6 +40,9 @@ pub trait YomiHost {
         Err(-6)
     }
     fn shisho_command(&mut self, cmd: &str) -> Result<String, i32>;
+    fn open_editor(&mut self, _path: &str) -> Result<(), i32> {
+        Err(-6)
+    }
     fn write_stdout(&mut self, text: &str);
 }
 
@@ -793,7 +796,7 @@ impl YomiShell {
                 0,
                 String::from(
                     "\x1b[1;36mYomi\x1b[0m (Tsundoku OS Graph Shell M6)\n\
-                     Files (BunkoFS): ls [-l], cd, pwd, cat, echo, touch, mkdir, cp, mv, rm, stat, grep, wc, head, sync\n\
+                     Files (BunkoFS): ls [-l], cd, pwd, cat, fude/nano <file>, echo, touch, mkdir, cp, mv, rm, stat, grep, wc, head, sync\n\
                      System & HW:     sysinfo (neofetch), free, df, lsblk, lspci, uname, uptime, poweroff\n\
                      Shell:           env, export, unset, alias, history, source/run <file.yomi>, clear, test\n\
                      Patchbay:        nodes, graph, wire <src:slot> -> <dst:slot>, tap <src> <dst>, swap <node> [bin]\n\
@@ -1093,6 +1096,14 @@ impl YomiShell {
                         self.eval_script_captured(host, &script)
                     }
                     Err(e) => (1, format!("run: {path}: error ({e})\n")),
+                }
+            }
+            "fude" | "nano" => {
+                let target = args.first().map(String::as_str).unwrap_or("untitled.txt");
+                let resolved = self.resolve_path(target);
+                match host.open_editor(&resolved) {
+                    Ok(()) => (0, String::new()),
+                    Err(e) => (1, format!("fude: cannot open {target} ({e})\n")),
                 }
             }
             "sync" => match host.fs_sync() {

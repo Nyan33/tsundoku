@@ -276,7 +276,7 @@ extern "C" fn _start() -> ! {
     hal::disable_interrupts();
     hal::serial::init();
 
-    klog!("HON", "Tsundoku OS (Hon) M6 booting...");
+    klog!("HON", "Tsundoku OS (Hon) M7 booting...");
 
     if !BASE_REVISION.is_supported() {
         panic!("Unsupported Limine base revision");

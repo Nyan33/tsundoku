@@ -79,6 +79,7 @@ pub static ORACLE_M5_FSDELTA_OK: AtomicBool = AtomicBool::new(false);
 pub static ORACLE_M5_BUNKOFS_256K_OK: AtomicBool = AtomicBool::new(false);
 pub static ORACLE_M6_YOMI_SCRIPT_OK: AtomicBool = AtomicBool::new(false);
 pub static ORACLE_M6_YOMI_PATCHBAY_OK: AtomicBool = AtomicBool::new(false);
+pub static ORACLE_M7_FUDE_OK: AtomicBool = AtomicBool::new(false);
 
 /// Creates a new shared SPSC `PortRing` backed by contiguous zeroed physical frames.
 pub fn create_port(schema_id: SchemaId, irq_gsi: Option<u32>) -> Result<PortId, &'static str> {
@@ -830,6 +831,9 @@ pub fn observe_user_debug_log(node_name: &str, msg: &str) {
     }
     if node_name == "yomi" && msg.contains("M6_YOMI_PATCHBAY_OK") {
         ORACLE_M6_YOMI_PATCHBAY_OK.store(true, Ordering::SeqCst);
+    }
+    if node_name == "fude" && msg.contains("M7_FUDE_EXITED_OK") {
+        ORACLE_M7_FUDE_OK.store(true, Ordering::SeqCst);
     }
 }
 

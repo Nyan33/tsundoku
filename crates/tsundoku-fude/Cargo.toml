@@ -1,0 +1,10 @@
+[package]
+name = "tsundoku-fude"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Fude nano-style text and config editor engine for Tsundoku OS (#![no_std])"
+
+[dependencies]
+tsundoku-tui.workspace = true

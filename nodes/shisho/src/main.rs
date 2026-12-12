@@ -1443,6 +1443,117 @@ fn run_m6_yomi_selftest(
     graph.remove_node(blk_node);
 }
 
+fn push_key_event(client: &ControlPageClient, out: &mut RingWriter, slot_idx: u8, ev: KeyEventPayload) {
+    let seq = out.next_seq();
+    if let Ok(slot) = ev.to_msg_slot(seq) {
+        loop {
+            match out.try_push(slot) {
+                Ok(()) => {
+                    client.mark_notify(slot_idx);
+                    let _ = client.flush_notifications();
+                    return;
+                }
+                Err(AbiError::BufferFull | AbiError::PortPaused) => {
+                    let _ = client.sync(WaitMask::EMPTY, SyncFlags::empty(), 2_000_000);
+                }
+                Err(_) => return,
+            }
+        }
+    }
+}
+
+/// M7 Fude end-to-end self-test:
+/// Spawns `blk-virtio`, `bunko-fs`, and standalone Ring 3 `fude`, feeds a scripted sequence of
+/// `KeyEvent`s (`Ctrl+W` search "Yomi" -> type "FUDE_M7_OK " -> `Ctrl+O` save -> `Ctrl+X` exit),
+/// verifying persisted edit on the real VirtIO-Blk BunkoFS volume.
+fn run_m7_fude_selftest(client: &ControlPageClient, ctrl: &mut ControlClient) {
+    let self_id = client.node_id();
+    let blk_node = ctrl
+        .spawn_node(client, "blk-virtio", SpawnCapFlags::VIRTIO_BLK)
+        .expect("M7 spawn blk-virtio");
+    let bunko_node = ctrl
+        .spawn_node(client, "bunko-fs", SpawnCapFlags::empty())
+        .expect("M7 spawn bunko-fs");
+    let fude_node = ctrl
+        .spawn_node(client, "fude", SpawnCapFlags::empty())
+        .expect("M7 spawn fude");
+
+    let blk_req = ctrl
+        .create_port(client, schema::BLK_IO_V1, None)
+        .expect("M7 blk_req");
+    let blk_rep = ctrl
+        .create_port(client, schema::BLK_IO_V1, None)
+        .expect("M7 blk_rep");
+    let fs_req = ctrl
+        .create_port(client, schema::FS_RPC_V1, None)
+        .expect("M7 fs_req");
+    let fs_rep = ctrl
+        .create_port(client, schema::FS_RPC_V1, None)
+        .expect("M7 fs_rep");
+    let key_port = ctrl
+        .create_port(client, schema::KEY_EVENT_V1, None)
+        .expect("M7 key_port");
+
+    ctrl.bind_port(client, blk_req, bunko_node, 0, PortDirection::Output)
+        .unwrap();
+    ctrl.bind_port(client, blk_req, blk_node, 0, PortDirection::Input)
+        .unwrap();
+    ctrl.bind_port(client, blk_rep, blk_node, 1, PortDirection::Output)
+        .unwrap();
+    ctrl.bind_port(client, blk_rep, bunko_node, 1, PortDirection::Input)
+        .unwrap();
+
+    ctrl.bind_port(client, fs_req, fude_node, 2, PortDirection::Output)
+        .unwrap();
+    ctrl.bind_port(client, fs_req, bunko_node, 2, PortDirection::Input)
+        .unwrap();
+    ctrl.bind_port(client, fs_rep, bunko_node, 3, PortDirection::Output)
+        .unwrap();
+    ctrl.bind_port(client, fs_rep, fude_node, 3, PortDirection::Input)
+        .unwrap();
+
+    ctrl.bind_port(client, key_port, self_id, 14, PortDirection::Output)
+        .unwrap();
+    ctrl.bind_port(client, key_port, fude_node, 0, PortDirection::Input)
+        .unwrap();
+
+    let mut key_out = client.open_writer(14).expect("M7 key_out slot 14");
+
+    let key = |ch: u8, mods: KeyModifiers| KeyEventPayload {
+        scancode: 0,
+        modifiers: mods,
+        codepoint: u32::from(ch),
+        pressed: 1,
+        _reserved: [0; 7],
+    };
+
+    // Ctrl+W -> "Yomi" -> Enter
+    push_key_event(client, &mut key_out, 14, key(b'w', KeyModifiers::CTRL));
+    for &b in b"Yomi" {
+        push_key_event(client, &mut key_out, 14, key(b, KeyModifiers::empty()));
+    }
+    push_key_event(client, &mut key_out, 14, key(0x0A, KeyModifiers::empty()));
+
+    // Insert "FUDE_M7_OK " right before "Yomi"
+    for &b in b"FUDE_M7_OK " {
+        push_key_event(client, &mut key_out, 14, key(b, KeyModifiers::empty()));
+    }
+
+    // Ctrl+O -> Enter (save + sync to BunkoFS), then Ctrl+X (exit)
+    push_key_event(client, &mut key_out, 14, key(b'o', KeyModifiers::CTRL));
+    push_key_event(client, &mut key_out, 14, key(0x0A, KeyModifiers::empty()));
+    push_key_event(client, &mut key_out, 14, key(b'x', KeyModifiers::CTRL));
+
+    // Allow `fude` time to write & sync to `bunko-fs` and log `M7_FUDE_EXITED_OK`.
+    for _ in 0..30 {
+        let _ = client.sync(WaitMask::EMPTY, SyncFlags::empty(), 20_000_000);
+    }
+
+    let _ = ctrl.destroy_node(client, fude_node);
+    let _ = ctrl.destroy_node(client, bunko_node);
+    let _ = ctrl.destroy_node(client, blk_node);
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn _start(cp_ptr: *const ControlPage) -> ! {
     let client = unsafe { ControlPageClient::from_raw(cp_ptr) }.expect("valid ControlPage");
@@ -1545,6 +1656,7 @@ pub extern "C" fn _start(cp_ptr: *const ControlPage) -> ! {
         run_kagami_selftest(&client, &mut ctrl);
         run_m5_storage_selftest(&client, &mut ctrl);
         run_m6_yomi_selftest(&client, &mut ctrl, &mut graph);
+        run_m7_fude_selftest(&client, &mut ctrl);
     } else {
         sys_debug_log("SHISHO_BOOT_GRAPH_READY");
     }

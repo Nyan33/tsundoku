@@ -4,6 +4,8 @@ members = [
     "crates/tsundoku-abi",
     "crates/tsundoku-satsu",
     "crates/tsundoku-bunkofs",
+    "crates/tsundoku-tui",
+    "crates/tsundoku-fude",
     "crates/tsundoku-yomi",
     "crates/tsundoku-node",
     "crates/tsundoku-kernel",
@@ -14,6 +16,7 @@ members = [
     "nodes/blk-ram",
     "nodes/bunko-fs",
     "nodes/yomi",
+    "nodes/fude",
     "nodes/kbd-ps2",
     "nodes/router-demo",
     "nodes/fb-console",
@@ -25,6 +28,8 @@ default-members = [
     "crates/tsundoku-abi",
     "crates/tsundoku-satsu",
     "crates/tsundoku-bunkofs",
+    "crates/tsundoku-tui",
+    "crates/tsundoku-fude",
     "crates/tsundoku-yomi",
     "crates/tsundoku-node",
     "xtask",
@@ -45,5 +50,7 @@ x86_64 = { version = "0.15.5", default-features = false, features = ["instructio
 tsundoku-abi = { path = "crates/tsundoku-abi" }
 tsundoku-satsu = { path = "crates/tsundoku-satsu" }
 tsundoku-bunkofs = { path = "crates/tsundoku-bunkofs" }
+tsundoku-tui = { path = "crates/tsundoku-tui" }
+tsundoku-fude = { path = "crates/tsundoku-fude" }
 tsundoku-yomi = { path = "crates/tsundoku-yomi" }
 tsundoku-node = { path = "crates/tsundoku-node" }

@@ -1,0 +1,10 @@
+[package]
+name = "tsundoku-tui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Lightweight #![no_std] double-buffered ANSI/VT TUI library for Tsundoku OS"
+
+[dependencies]
+tsundoku-abi.workspace = true

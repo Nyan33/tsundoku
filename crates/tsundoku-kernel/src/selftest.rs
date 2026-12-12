@@ -345,6 +345,16 @@ fn test_m2_ring3_graph(graph: BootGraph, primary_fb: Option<BootFramebuffer>) {
         }
         crate::kprintln!("[TEST] PASS: m6_yomi_script");
         crate::kprintln!("[TEST] PASS: m6_yomi_patchbay");
+
+        let m7_start = apic::ticks();
+        while !ipc::ORACLE_M7_FUDE_OK.load(Ordering::SeqCst) {
+            if apic::ticks() - m7_start > 800 {
+                panic!("Timed out waiting for M7 Fude editor save/exit test");
+            }
+            sched::yield_now();
+            hal::halt();
+        }
+        crate::kprintln!("[TEST] PASS: m7_fude_editor");
     }
 
     sched::set_active(false);

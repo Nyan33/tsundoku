@@ -19,12 +19,14 @@ use alloc::vec::Vec;
 use core::panic::PanicInfo;
 
 use linked_list_allocator::LockedHeap;
+use tsundoku_fude::{FudeEditor, FudeEvent, FudeStorage};
 use tsundoku_node::{
     AbiError, ConsoleTextChunk, ControlPage, ControlPageClient, FsRpcOp, FsRpcPageMeta, FsRpcReply,
     FsRpcRequest, KeyEventPayload, KeyModifiers, MsgFlags, MsgSlot, NodeLoop, OwnedPagePool,
     OwnedPageSpan, PAGE_SIZE, PagePerms, RingReader, RingWriter, SyncFlags, WaitMask, schema,
     send_pages, sys_debug_log,
 };
+use tsundoku_tui::decode_key_event;
 use tsundoku_yomi::{EditAction, LineEditor, YomiHost, YomiShell};
 
 const USER_HEAP_SIZE: usize = 256 * 1024;
@@ -35,6 +37,7 @@ static ALLOCATOR: LockedHeap = LockedHeap::empty();
 
 struct RingYomiHost {
     client: ControlPageClient,
+    key_in: Option<RingReader>,
     text_out: Option<RingWriter>,
     fs_out: RingWriter,
     fs_in: RingReader,
@@ -42,6 +45,14 @@ struct RingYomiHost {
     shisho_in: Option<RingReader>,
     io_span: Option<OwnedPageSpan>,
     next_req_id: u32,
+}
+
+impl FudeStorage for RingYomiHost {
+    fn save_file(&mut self, path: &str, data: &[u8]) -> Result<(), i32> {
+        self.fs_write_file(path, data, false)?;
+        let _ = self.fs_sync();
+        Ok(())
+    }
 }
 
 impl RingYomiHost {
@@ -338,6 +349,58 @@ impl YomiHost for RingYomiHost {
         Ok(String::from_utf8_lossy(&response).into_owned())
     }
 
+    fn open_editor(&mut self, path: &str) -> Result<(), i32> {
+        if self.key_in.is_none() {
+            return Err(-6);
+        }
+        let initial = self
+            .fs_read_file(path)
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .unwrap_or_default();
+
+        // Standard 1280x800 LFB console dimensions: 156 cols x 48 rows (safe default 120x40).
+        let mut editor = FudeEditor::new(path, &initial, 120, 40);
+        let first_frame = editor.render();
+        self.write_stdout(&first_frame);
+
+        let key_wait = WaitMask::bit(0).unwrap();
+        let node_loop = NodeLoop::new(64);
+        loop {
+            let mut exited = false;
+            loop {
+                let maybe_slot = match self.key_in.as_mut() {
+                    Some(k) => k.try_pop().ok(),
+                    None => None,
+                };
+                let Some(slot) = maybe_slot else {
+                    break;
+                };
+                let Some(ev) = KeyEventPayload::from_msg_slot(&slot) else {
+                    continue;
+                };
+                let Some(key) = decode_key_event(&ev) else {
+                    continue;
+                };
+                let res = editor.handle_key(key, self);
+                let diff = editor.render();
+                self.write_stdout(&diff);
+                if res == FudeEvent::Exit {
+                    exited = true;
+                    break;
+                }
+            }
+            if exited {
+                break;
+            }
+            let has_key = self.key_in.as_ref().is_some_and(|k| k.available() > 0);
+            let _ = node_loop.wait_or_poll(&self.client, key_wait, u64::MAX, || has_key);
+        }
+
+        // Restore clean shell screen after exiting Fude.
+        self.write_stdout("\x1b[0m\x1b[2J\x1b[H");
+        Ok(())
+    }
+
     fn write_stdout(&mut self, text: &str) {
         if self.text_out.is_none() {
             self.text_out = self.client.open_writer(1);
@@ -394,6 +457,7 @@ pub extern "C" fn _start(cp_ptr: *const ControlPage) -> ! {
 
     let mut host = RingYomiHost {
         client,
+        key_in: None,
         text_out,
         fs_out,
         fs_in,
@@ -451,7 +515,7 @@ pub extern "C" fn _start(cp_ptr: *const ControlPage) -> ! {
     }
 
     // Interactive mode: wait for keyboard + console and enter full LineEditor REPL!
-    let mut key_in = host.client.wait_open_reader(0);
+    host.key_in = Some(host.client.wait_open_reader(0));
     if host.text_out.is_none() {
         host.text_out = Some(host.client.wait_open_writer(1));
     }
@@ -461,9 +525,9 @@ pub extern "C" fn _start(cp_ptr: *const ControlPage) -> ! {
     host.write_stdout(
         "\x1b[2J\x1b[H\
          \x1b[1;36m============================================================\x1b[0m\n\
-         \x1b[1;33m  Tsundoku OS 64-bit  |  Yomi Graph Shell (M6) + BunkoFS v1 \x1b[0m\n\
+         \x1b[1;33m  Tsundoku OS 64-bit | Yomi Shell (M6) + Fude (M7) + BunkoFS\x1b[0m\n\
          \x1b[1;36m============================================================\x1b[0m\n\
-         Try \x1b[1;32msysinfo\x1b[0m, \x1b[1;32mfree\x1b[0m, \x1b[1;32mdf\x1b[0m, \x1b[1;32mlsblk\x1b[0m, \x1b[1;32mlspci\x1b[0m, \x1b[1;32mnodes\x1b[0m, \x1b[1;32mls -l\x1b[0m, or \x1b[1;32mhelp\x1b[0m.\n\n",
+         Try \x1b[1;32msysinfo\x1b[0m, \x1b[1;32mfree\x1b[0m, \x1b[1;32mdf\x1b[0m, \x1b[1;32mlspci\x1b[0m, \x1b[1;32mfude notes.txt\x1b[0m, \x1b[1;32mnodes\x1b[0m, or \x1b[1;32mhelp\x1b[0m.\n\n",
     );
 
     let mut editor = LineEditor::new();
@@ -473,7 +537,14 @@ pub extern "C" fn _start(cp_ptr: *const ControlPage) -> ! {
     let node_loop = NodeLoop::new(64);
 
     loop {
-        while let Ok(slot) = key_in.try_pop() {
+        loop {
+            let maybe_slot = match host.key_in.as_mut() {
+                Some(k) => k.try_pop().ok(),
+                None => None,
+            };
+            let Some(slot) = maybe_slot else {
+                break;
+            };
             let Some(key) = KeyEventPayload::from_msg_slot(&slot) else {
                 continue;
             };
@@ -564,7 +635,8 @@ pub extern "C" fn _start(cp_ptr: *const ControlPage) -> ! {
             }
         }
 
-        let _ = node_loop.wait_or_poll(&host.client, key_wait, u64::MAX, || key_in.available() > 0);
+        let has_key = host.key_in.as_ref().is_some_and(|k| k.available() > 0);
+        let _ = node_loop.wait_or_poll(&host.client, key_wait, u64::MAX, || has_key);
     }
 }
 

@@ -23,6 +23,7 @@ const CORE_NODES: &[&str] = &[
     "blk-ram",
     "bunko-fs",
     "yomi",
+    "fude",
     "kbd-ps2",
     "router-demo",
     "fb-console",
@@ -35,6 +36,7 @@ const TEST_NODES: &[&str] = &[
     "blk-ram",
     "bunko-fs",
     "yomi",
+    "fude",
     "kbd-ps2",
     "router-demo",
     "fb-console",
@@ -62,6 +64,7 @@ const REQUIRED_TEST_MARKERS: &[&str] = &[
     "[TEST] PASS: m5_bunkofs_256k_persist",
     "[TEST] PASS: m6_yomi_script",
     "[TEST] PASS: m6_yomi_patchbay",
+    "[TEST] PASS: m7_fude_editor",
     "[TEST] ALL PASSED",
 ];
 
@@ -101,7 +104,7 @@ fn print_usage() {
          \tcargo xtask build-nodes [--release]                   Build Ring 3 Patchbay node ELF64 binaries\n\
          \tcargo xtask mkfs-bunko [--output PATH] [--size-mb N]  Generate a populated 64-bit BunkoFS v1 disk image\n\
          \tcargo xtask run [--release]                           Boot Hon + Ring 3 nodes in QEMU (UEFI/Limine)\n\
-         \tcargo xtask test [--release]                          Run headless QEMU M1–M6 self-test oracle"
+         \tcargo xtask test [--release]                          Run headless QEMU M1–M7 self-test oracle"
     );
 }
 
@@ -542,7 +545,7 @@ fn cmd_test(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    println!("[INFO] Running headless QEMU M1–M6 self-test oracle (timeout 30s)...");
+    println!("[INFO] Running headless QEMU M1–M7 self-test oracle (timeout 30s)...");
     let outcome = match run_qemu(
         &root,
         &esp_dir,
@@ -614,7 +617,15 @@ fn cmd_test(args: &[String]) -> ExitCode {
         "[OK] Host verified persisted /home/user/bench256k.bin on VirtIO-Blk disk (256 KiB, CRC32C=0x{expected_crc:08X})"
     );
 
-    println!("[OK] QEMU oracle verified all M1–M6 Ring 0, Zero-Copy, Shisho, BunkoFS & Yomi tests!");
+    if let Err(msg) =
+        bunko::verify_image_file_contains(&bunko_img, "/home/user/notes.txt", "FUDE_M7_OK Yomi")
+    {
+        eprintln!("[FAIL] Host-side M7 Fude edit persistence check failed: {msg}");
+        return ExitCode::FAILURE;
+    }
+    println!("[OK] Host verified M7 Fude saved edit ('FUDE_M7_OK Yomi') inside /home/user/notes.txt");
+
+    println!("[OK] QEMU oracle verified all M1–M7 Ring 0, Zero-Copy, Shisho, BunkoFS, Yomi & Fude tests!");
     ExitCode::SUCCESS
 }
 
