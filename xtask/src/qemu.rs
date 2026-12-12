@@ -170,6 +170,8 @@ fn run_qemu_with_cpu(
         .arg("q35")
         .arg("-cpu")
         .arg(cpu_model)
+        .arg("-smp")
+        .arg("2")
         .arg("-m")
         .arg("256M")
         .arg("-drive")

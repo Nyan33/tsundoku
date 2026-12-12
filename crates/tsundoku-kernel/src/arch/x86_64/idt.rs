@@ -12,6 +12,8 @@ use super::gdt::{DOUBLE_FAULT_IST_INDEX, PAGE_FAULT_IST_INDEX};
 
 pub const LAPIC_TIMER_VECTOR: u8 = 0x30;
 pub const IRQ1_VECTOR: u8 = 0x31;
+pub const TLB_SHOOTDOWN_VECTOR: u8 = 0x32;
+pub const RESCHED_IPI_VECTOR: u8 = 0x33;
 pub const LAPIC_SPURIOUS_VECTOR: u8 = 0xFF;
 
 pub static BREAKPOINT_HIT: AtomicBool = AtomicBool::new(false);
@@ -42,11 +44,20 @@ pub fn init() {
 
         idt[LAPIC_TIMER_VECTOR].set_handler_fn(lapic_timer_handler);
         idt[IRQ1_VECTOR].set_handler_fn(irq1_handler);
+        idt[TLB_SHOOTDOWN_VECTOR].set_handler_fn(tlb_shootdown_handler);
+        idt[RESCHED_IPI_VECTOR].set_handler_fn(resched_ipi_handler);
         idt[LAPIC_SPURIOUS_VECTOR].set_handler_fn(lapic_spurious_handler);
         idt
     });
 
     idt.load();
+}
+
+/// Loads the shared static IDT on an Application Processor (AP).
+pub fn load_for_ap() {
+    if let Some(idt) = IDT.get() {
+        idt.load();
+    }
 }
 
 #[inline]
@@ -168,7 +179,11 @@ extern "x86-interrupt" fn page_fault_handler(
 }
 
 extern "x86-interrupt" fn lapic_timer_handler(_stack_frame: InterruptStackFrame) {
-    let ticks = TIMER_TICKS.fetch_add(1, Ordering::Relaxed) + 1;
+    let ticks = if super::smp::current_cpu_idx() == 0 {
+        TIMER_TICKS.fetch_add(1, Ordering::Relaxed) + 1
+    } else {
+        TIMER_TICKS.load(Ordering::Relaxed)
+    };
     super::apic::eoi();
     crate::sched::on_timer_tick(ticks);
 }
@@ -176,6 +191,16 @@ extern "x86-interrupt" fn lapic_timer_handler(_stack_frame: InterruptStackFrame)
 extern "x86-interrupt" fn irq1_handler(_stack_frame: InterruptStackFrame) {
     crate::ipc::deliver_irq(1, None);
     super::apic::eoi();
+}
+
+extern "x86-interrupt" fn tlb_shootdown_handler(_stack_frame: InterruptStackFrame) {
+    crate::mm::tlb::handle_shootdown_ipi();
+    super::apic::eoi();
+}
+
+extern "x86-interrupt" fn resched_ipi_handler(_stack_frame: InterruptStackFrame) {
+    super::apic::eoi();
+    crate::sched::on_resched_ipi();
 }
 
 extern "x86-interrupt" fn lapic_spurious_handler(_stack_frame: InterruptStackFrame) {

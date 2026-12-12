@@ -9,6 +9,7 @@ use x86_64::registers::model_specific::{Efer, EferFlags, GsBase, KernelGsBase, L
 use x86_64::registers::rflags::RFlags;
 
 use super::gdt;
+use super::smp::{self, MAX_CPUS};
 
 const USER_ADDR_LIMIT: u64 = 0x0000_8000_0000_0000;
 
@@ -21,16 +22,24 @@ struct CpuSyscallData {
 
 struct SyncSyscallData(UnsafeCell<CpuSyscallData>);
 
-// SAFETY: Single-core BSP; accessed only with interrupts disabled during syscall entry or ctx switch.
+// SAFETY: Entry `i` is accessed exclusively by CPU `i` with interrupts disabled.
 unsafe impl Sync for SyncSyscallData {}
 
-static CPU_SYSCALL_DATA: SyncSyscallData = SyncSyscallData(UnsafeCell::new(CpuSyscallData {
-    kernel_rsp: 0,
-    user_rsp: 0,
-}));
+static CPU_SYSCALL_DATA: [SyncSyscallData; MAX_CPUS] = [const {
+    SyncSyscallData(UnsafeCell::new(CpuSyscallData {
+        kernel_rsp: 0,
+        user_rsp: 0,
+    }))
+}; MAX_CPUS];
 
-/// Initializes `EFER.SCE`, `STAR`, `LSTAR`, `SFMASK`, and `KERNEL_GS_BASE`.
+/// Initializes `EFER.SCE`, `STAR`, `LSTAR`, `SFMASK`, and `KERNEL_GS_BASE` on BSP (CPU 0).
 pub fn init() {
+    init_cpu(0);
+}
+
+/// Initializes `SYSCALL`/`SYSRET` MSRs and per-CPU `KERNEL_GS_BASE` for `cpu_idx`.
+pub fn init_cpu(cpu_idx: usize) {
+    let idx = cpu_idx.min(MAX_CPUS - 1);
     let sel = gdt::selectors();
 
     // SAFETY: Standard x86_64 SYSCALL/SYSRET MSR setup matching our GDT descriptor layout.
@@ -48,16 +57,17 @@ pub fn init() {
             RFlags::INTERRUPT_FLAG | RFlags::DIRECTION_FLAG | RFlags::TRAP_FLAG,
         );
         GsBase::write(VirtAddr::zero());
-        KernelGsBase::write(VirtAddr::from_ptr(CPU_SYSCALL_DATA.0.get()));
+        KernelGsBase::write(VirtAddr::from_ptr(CPU_SYSCALL_DATA[idx].0.get()));
     }
 }
 
-/// Updates the Ring 0 kernel stack pointer loaded on `syscall` entry for the active task.
+/// Updates the Ring 0 kernel stack pointer loaded on `syscall` entry for this CPU's active task.
 pub fn set_kernel_rsp(rsp: u64) {
     super::without_interrupts(|| {
-        // SAFETY: Interrupts disabled on BSP.
+        let idx = smp::current_cpu_idx();
+        // SAFETY: Interrupts disabled; entry `idx` is owned exclusively by this CPU.
         unsafe {
-            (*CPU_SYSCALL_DATA.0.get()).kernel_rsp = rsp;
+            (*CPU_SYSCALL_DATA[idx].0.get()).kernel_rsp = rsp;
         }
     });
 }

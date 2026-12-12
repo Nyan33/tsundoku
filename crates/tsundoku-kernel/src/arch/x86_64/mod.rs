@@ -10,6 +10,7 @@ pub mod pci;
 pub mod rng;
 pub mod rtc;
 pub mod serial;
+pub mod smp;
 pub mod syscall;
 
 use x86_64::registers::control::{Cr0, Cr0Flags, Cr4, Cr4Flags};

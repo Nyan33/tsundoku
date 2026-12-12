@@ -65,6 +65,7 @@ const REQUIRED_TEST_MARKERS: &[&str] = &[
     "[TEST] PASS: m6_yomi_script",
     "[TEST] PASS: m6_yomi_patchbay",
     "[TEST] PASS: m7_fude_editor",
+    "[TEST] PASS: m7_5_smp_multicore",
     "[TEST] ALL PASSED",
 ];
 

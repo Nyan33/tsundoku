@@ -14,15 +14,21 @@ const IA32_APIC_BASE_MSR: u32 = 0x1B;
 const APIC_BASE_ENABLE: u64 = 1 << 11;
 const APIC_BASE_ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
 
+const REG_ID: u32 = 0x020;
 const REG_TPR: u32 = 0x080;
 const REG_EOI: u32 = 0x0B0;
 const REG_SVR: u32 = 0x0F0;
+const REG_ICR_LOW: u32 = 0x300;
+const REG_ICR_HIGH: u32 = 0x310;
 const REG_LVT_TIMER: u32 = 0x320;
 const REG_TIMER_INIT_CNT: u32 = 0x380;
 const REG_TIMER_CURR_CNT: u32 = 0x390;
 const REG_TIMER_DIVIDE: u32 = 0x3E0;
 
 const SVR_ENABLE: u32 = 1 << 8;
+const ICR_DELIVERY_PENDING: u32 = 1 << 12;
+const ICR_LEVEL_ASSERT: u32 = 1 << 14;
+const ICR_DEST_ALL_EXCL_SELF: u32 = 0b11 << 18;
 const LVT_MASKED: u32 = 1 << 16;
 const LVT_PERIODIC: u32 = 1 << 17;
 const TIMER_DIV_16: u32 = 0x3;
@@ -34,6 +40,8 @@ const IOAPIC_DEFAULT_PHYS: u64 = 0xFEC0_0000;
 static LAPIC_VIRT_BASE: AtomicU64 = AtomicU64::new(0);
 static IOAPIC_VIRT_BASE: AtomicU64 = AtomicU64::new(0);
 static CALIBRATED_TSC_MHZ: AtomicU64 = AtomicU64::new(0);
+static CALIBRATED_TICKS_10MS: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(DEFAULT_FALLBACK_TICKS);
 
 #[derive(Copy, Clone, Debug)]
 pub struct ApicInfo {
@@ -69,6 +77,7 @@ pub fn init() -> Result<ApicInfo, &'static str> {
 
     let (ticks_per_10ms, tsc_mhz) = calibrate_timer();
     CALIBRATED_TSC_MHZ.store(tsc_mhz, Ordering::Release);
+    CALIBRATED_TICKS_10MS.store(ticks_per_10ms, Ordering::Release);
 
     // Configure periodic timer at 100 Hz (10 ms interval).
     write_reg(REG_TIMER_DIVIDE, TIMER_DIV_16);
@@ -82,6 +91,52 @@ pub fn init() -> Result<ApicInfo, &'static str> {
         timer_hz: u64::from(ticks_per_10ms) * 100,
         tsc_mhz,
     })
+}
+
+/// Initializes an Application Processor's Local APIC and starts its 100 Hz periodic timer.
+pub fn init_ap() {
+    let mut msr = Msr::new(IA32_APIC_BASE_MSR);
+    // SAFETY: Enabling AP's Local APIC via `IA32_APIC_BASE`.
+    unsafe {
+        let mut apic_msr = msr.read();
+        if (apic_msr & APIC_BASE_ENABLE) == 0 {
+            apic_msr |= APIC_BASE_ENABLE;
+            msr.write(apic_msr);
+        }
+    }
+    write_reg(REG_TPR, 0);
+    write_reg(REG_SVR, SVR_ENABLE | u32::from(LAPIC_SPURIOUS_VECTOR));
+    let ticks_per_10ms = CALIBRATED_TICKS_10MS.load(Ordering::Acquire);
+    write_reg(REG_TIMER_DIVIDE, TIMER_DIV_16);
+    write_reg(REG_LVT_TIMER, LVT_PERIODIC | u32::from(LAPIC_TIMER_VECTOR));
+    write_reg(REG_TIMER_INIT_CNT, ticks_per_10ms);
+}
+
+/// Returns this CPU's hardware Local APIC ID (`0` before LAPIC MMIO is mapped).
+#[inline]
+pub fn current_lapic_id() -> u8 {
+    if LAPIC_VIRT_BASE.load(Ordering::Acquire) == 0 {
+        return 0;
+    }
+    (read_reg(REG_ID) >> 24) as u8
+}
+
+/// Broadcasts a fixed Inter-Processor Interrupt (`vector`) to all online CPUs except self.
+pub fn send_ipi_all_excluding_self(vector: u8) {
+    if LAPIC_VIRT_BASE.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    for _ in 0..100_000u32 {
+        if (read_reg(REG_ICR_LOW) & ICR_DELIVERY_PENDING) == 0 {
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    write_reg(REG_ICR_HIGH, 0);
+    write_reg(
+        REG_ICR_LOW,
+        ICR_DEST_ALL_EXCL_SELF | ICR_LEVEL_ASSERT | u32::from(vector),
+    );
 }
 
 /// Signals End-of-Interrupt to the Local APIC.

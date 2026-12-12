@@ -20,8 +20,8 @@ use core::slice;
 
 use limine::BaseRevision;
 use limine::request::{
-    FramebufferRequest, HhdmRequest, MemoryMapRequest, ModuleRequest, RequestsEndMarker,
-    RequestsStartMarker, StackSizeRequest,
+    FramebufferRequest, HhdmRequest, MemoryMapRequest, ModuleRequest, MpRequest,
+    RequestsEndMarker, RequestsStartMarker, StackSizeRequest,
 };
 use spin::Once;
 use tsundoku_abi::{MsgSlot, NodeId, PAGE_SIZE, PortDirection, SYS_SYNC_NR, schema};
@@ -111,6 +111,10 @@ static MEMORY_MAP_REQUEST: MemoryMapRequest = MemoryMapRequest::new();
 #[used]
 #[unsafe(link_section = ".limine_requests")]
 static MODULE_REQUEST: ModuleRequest = ModuleRequest::new();
+
+#[used]
+#[unsafe(link_section = ".limine_requests")]
+static MP_REQUEST: MpRequest = MpRequest::new();
 
 #[used]
 #[unsafe(link_section = ".limine_requests_end")]
@@ -354,13 +358,23 @@ extern "C" fn _start() -> ! {
     let pcid_enabled = mm::vmm::init(hhdm_offset);
     let invpcid_enabled = mm::tlb::init();
     let pinned_pt_pages = mm::vmm::mark_active_page_tables_pinned();
-    let reclaimed_frames = mm::pmm::reclaim_bootloader_memory();
-    let pmm_after = mm::pmm::stats().expect("PMM stats after reclaim");
 
     mm::heap::init().expect("Kernel heap init failed");
     let apic_info = arch::current::apic::init().expect("Local APIC init failed");
     arch::current::apic::init_ioapic_irq1().expect("IOAPIC IRQ1 init failed");
     sched::init();
+
+    let (online_cpus, bsp_lapic_id) = if let Some(mp_resp) = MP_REQUEST.get_response() {
+        let count = arch::current::smp::start_aps(mp_resp);
+        (count, mp_resp.bsp_lapic_id())
+    } else {
+        arch::current::smp::init_bsp(u32::from(arch::current::apic::current_lapic_id()));
+        (1, u32::from(arch::current::apic::current_lapic_id()))
+    };
+
+    // Safe to reclaim Limine bootloader memory now that all APs pivoted to permanent `.bss` stacks.
+    let reclaimed_frames = mm::pmm::reclaim_bootloader_memory();
+    let pmm_after = mm::pmm::stats().expect("PMM stats after reclaim");
 
     let abi_sanity = (SYS_SYNC_NR, core::mem::size_of::<MsgSlot>());
     klog!(
@@ -413,6 +427,13 @@ extern "C" fn _start() -> ! {
         apic_info.ticks_per_10ms,
         apic_info.timer_hz,
         apic_info.tsc_mhz
+    );
+    klog!(
+        "SMP",
+        "{} x86_64 CPUs online (BSP LAPIC {}, APs={})",
+        online_cpus,
+        bsp_lapic_id,
+        online_cpus.saturating_sub(1)
     );
 
     let rtc_dt = arch::current::rtc::init();

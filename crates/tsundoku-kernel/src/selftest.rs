@@ -355,6 +355,25 @@ fn test_m2_ring3_graph(graph: BootGraph, primary_fb: Option<BootFramebuffer>) {
             hal::halt();
         }
         crate::kprintln!("[TEST] PASS: m7_fude_editor");
+
+        let online_cpus = crate::arch::current::smp::online_cpus();
+        let ap_ticks = sched::ap_user_ticks();
+        let ipi_flushes = crate::mm::tlb::ipi_shootdowns();
+        assert!(
+            online_cpus >= 2,
+            "SMP expected >= 2 online CPUs, got {online_cpus}"
+        );
+        assert!(
+            ap_ticks > 0,
+            "SMP expected AP cores to execute Ring 3 nodes (ap_user_ticks={ap_ticks})"
+        );
+        crate::kprintln!(
+            "[TEST] SMP verified: online_cpus={}, ap_user_ticks={}, ipi_tlb_shootdowns={}",
+            online_cpus,
+            ap_ticks,
+            ipi_flushes
+        );
+        crate::kprintln!("[TEST] PASS: m7_5_smp_multicore");
     }
 
     sched::set_active(false);

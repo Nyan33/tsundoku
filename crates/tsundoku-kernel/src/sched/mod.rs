@@ -6,7 +6,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::arch::naked_asm;
 use core::ptr;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use spin::Mutex;
 use tsundoku_abi::{
@@ -18,7 +18,7 @@ use tsundoku_abi::{
 use x86_64::structures::paging::{PageTableFlags, PhysFrame};
 use x86_64::{PhysAddr, VirtAddr};
 
-use crate::arch::current::{gdt, ioport::IoPortCap, syscall};
+use crate::arch::current::{apic, gdt, idt, ioport::IoPortCap, smp::{self, MAX_CPUS}, syscall};
 use crate::hal;
 use crate::loader::elf;
 use crate::mm::pmm;
@@ -46,6 +46,9 @@ impl FxSaveArea {
 enum TaskState {
     Ready,
     Running,
+    /// Outgoing task whose registers are currently being saved onto its kernel stack by a CPU.
+    /// Prevents any other SMP core from stealing this task before `switch_context` completes.
+    SwitchingOut,
     Blocked {
         #[allow(dead_code)]
         wait_mask: u64,
@@ -61,6 +64,7 @@ struct Task {
     node_id: NodeId,
     name: String,
     is_user: bool,
+    pinned_cpu: Option<usize>,
     state: TaskState,
     qos: NodeQos,
     cpu_ticks: u64,
@@ -77,31 +81,42 @@ struct Task {
     active_cpus_mask: u64,
 }
 
-// SAFETY: Access is serialized through the interrupt-disabled `SCHED` mutex on BSP.
+// SAFETY: Access is serialized through the interrupt-disabled `SCHED` spin-mutex across SMP cores.
 unsafe impl Send for Task {}
 
 struct Scheduler {
     tasks: Vec<Box<Task>>,
-    current_idx: usize,
+    current_idx: [usize; MAX_CPUS],
+    idle_idx: [usize; MAX_CPUS],
+    slice_remaining: [u64; MAX_CPUS],
+    pending_release: [Option<usize>; MAX_CPUS],
     next_node_id: u64,
-    slice_remaining: u64,
 }
 
 impl Scheduler {
     const fn new() -> Self {
         Self {
             tasks: Vec::new(),
-            current_idx: 0,
+            current_idx: [0; MAX_CPUS],
+            idle_idx: [0; MAX_CPUS],
+            slice_remaining: [QUANTUM_TICKS; MAX_CPUS],
+            pending_release: [None; MAX_CPUS],
             next_node_id: 1,
-            slice_remaining: QUANTUM_TICKS,
         }
     }
 }
 
 static SCHED: Mutex<Scheduler> = Mutex::new(Scheduler::new());
 static SCHED_ACTIVE: AtomicBool = AtomicBool::new(false);
+static AP_USER_TICKS: AtomicU64 = AtomicU64::new(0);
 
-/// Initializes task 0 (the Ring 0 bootstrap / idle / test-orchestrator thread).
+/// Returns the number of scheduler timer ticks where an Application Processor (AP) ran a Ring 3 node.
+#[allow(dead_code)]
+pub fn ap_user_ticks() -> u64 {
+    AP_USER_TICKS.load(Ordering::Relaxed)
+}
+
+/// Initializes task 0 (the Ring 0 BSP bootstrap / idle / test-orchestrator thread).
 pub fn init() {
     hal::without_interrupts(|| {
         let mut sched = SCHED.lock();
@@ -113,6 +128,7 @@ pub fn init() {
             node_id: NodeId(0),
             name: String::from("hon-kernel"),
             is_user: false,
+            pinned_cpu: Some(0),
             state: TaskState::Running,
             qos: NodeQos::Default,
             cpu_ticks: 0,
@@ -127,8 +143,42 @@ pub fn init() {
             recv_arena_cursor: 0,
             active_cpus_mask: 1,
         }));
-        sched.current_idx = 0;
-        sched.slice_remaining = QUANTUM_TICKS;
+        sched.current_idx[0] = 0;
+        sched.idle_idx[0] = 0;
+        sched.slice_remaining[0] = QUANTUM_TICKS;
+    });
+}
+
+/// Registers an Application Processor's dedicated Ring 0 idle thread pinned to `cpu_idx`.
+pub fn init_ap_idle(cpu_idx: usize) {
+    let cpu = cpu_idx.min(MAX_CPUS - 1);
+    hal::without_interrupts(|| {
+        let mut sched = SCHED.lock();
+        let idx = sched.tasks.len();
+        let kstack_top = hal::read_rsp() & !0xF;
+        let name = alloc::format!("ap-idle-{cpu}");
+        sched.tasks.push(Box::new(Task {
+            node_id: NodeId(0),
+            name,
+            is_user: false,
+            pinned_cpu: Some(cpu),
+            state: TaskState::Running,
+            qos: NodeQos::Background,
+            cpu_ticks: 0,
+            syscall_count: 0,
+            address_space: None,
+            kernel_stack: None,
+            kernel_stack_top: kstack_top,
+            saved_rsp: 0,
+            fxsave: Box::new(FxSaveArea::new_initial()),
+            control_page_hhdm: None,
+            io_caps: Vec::new(),
+            recv_arena_cursor: 0,
+            active_cpus_mask: 1u64 << cpu,
+        }));
+        sched.current_idx[cpu] = idx;
+        sched.idle_idx[cpu] = idx;
+        sched.slice_remaining[cpu] = QUANTUM_TICKS;
     });
 }
 
@@ -270,6 +320,7 @@ pub fn spawn_user_node_ext(
             node_id,
             name: String::from(name),
             is_user: true,
+            pinned_cpu: None,
             state: TaskState::Ready,
             qos: default_qos_for_name(name),
             cpu_ticks: 0,
@@ -313,20 +364,22 @@ pub fn node_control_page(node_id: NodeId) -> Option<*mut ControlPage> {
 
 pub fn current_node_id() -> NodeId {
     hal::without_interrupts(|| {
+        let cpu = smp::current_cpu_idx();
         let sched = SCHED.lock();
         sched
             .tasks
-            .get(sched.current_idx)
+            .get(sched.current_idx[cpu])
             .map_or(NodeId(0), |t| t.node_id)
     })
 }
 
 pub fn current_node_name() -> String {
     hal::without_interrupts(|| {
+        let cpu = smp::current_cpu_idx();
         let sched = SCHED.lock();
         sched
             .tasks
-            .get(sched.current_idx)
+            .get(sched.current_idx[cpu])
             .map_or_else(|| String::from("hon-kernel"), |t| t.name.clone())
     })
 }
@@ -373,20 +426,39 @@ pub fn destroy_node(target: NodeId) -> Result<(), AbiError> {
     if target.0 == 0 || target == current_node_id() {
         return Err(AbiError::PermissionDenied);
     }
-    let found_name = hal::without_interrupts(|| {
+    let my_cpu = smp::current_cpu_idx();
+    let found = hal::without_interrupts(|| {
         let mut sched = SCHED.lock();
         let task = sched
             .tasks
             .iter_mut()
             .find(|t| t.node_id == target && t.is_user)?;
         task.state = TaskState::Dead;
-        task.active_cpus_mask = 0;
-        Some(task.name.clone())
+        let running_elsewhere = (task.active_cpus_mask & !(1u64 << my_cpu)) != 0;
+        Some((task.name.clone(), running_elsewhere))
     });
 
-    let Some(name) = found_name else {
+    let Some((name, running_elsewhere)) = found else {
         return Err(AbiError::InvalidArg);
     };
+
+    if running_elsewhere && smp::online_cpus() > 1 {
+        apic::send_ipi_all_excluding_self(idt::RESCHED_IPI_VECTOR);
+        for _ in 0..2_000_000u32 {
+            let still_active = hal::without_interrupts(|| {
+                let sched = SCHED.lock();
+                sched
+                    .tasks
+                    .iter()
+                    .find(|t| t.node_id == target)
+                    .is_some_and(|t| t.active_cpus_mask != 0)
+            });
+            if !still_active {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+    }
 
     let reclaimed = pmm::reclaim_node_frames(target);
     crate::klog!(
@@ -480,8 +552,9 @@ pub fn active_user_node_count() -> u64 {
 /// Records a `sys_sync` invocation for the currently executing task's telemetry counter.
 pub fn record_current_syscall() {
     hal::without_interrupts(|| {
+        let cpu = smp::current_cpu_idx();
         let mut sched = SCHED.lock();
-        let idx = sched.current_idx;
+        let idx = sched.current_idx[cpu];
         if let Some(task) = sched.tasks.get_mut(idx) {
             task.syscall_count = task.syscall_count.saturating_add(1);
         }
@@ -535,7 +608,7 @@ pub fn query_node_stats(node_id: NodeId) -> Result<(u64, u64, u64, u8, u8), AbiE
             .ok_or(AbiError::InvalidArg)?;
         let state_code = match task.state {
             TaskState::Ready => 0,
-            TaskState::Running => 1,
+            TaskState::Running | TaskState::SwitchingOut => 1,
             TaskState::Blocked { .. } => 2,
             TaskState::Paused => 3,
             TaskState::Dead => 4,
@@ -559,24 +632,30 @@ fn default_qos_for_name(name: &str) -> NodeQos {
     }
 }
 
-/// Marks a blocked node as `Ready` so it will be scheduled.
+/// Marks a blocked node as `Ready` so it will be scheduled (and nudges idle AP cores via IPI).
 pub fn wake_node(node_id: NodeId) {
-    hal::without_interrupts(|| {
+    let woke = hal::without_interrupts(|| {
         let mut sched = SCHED.lock();
         if let Some(task) = sched.tasks.iter_mut().find(|t| t.node_id == node_id)
             && matches!(task.state, TaskState::Blocked { .. })
         {
             task.state = TaskState::Ready;
+            return true;
         }
+        false
     });
+    if woke && smp::online_cpus() > 1 && SCHED_ACTIVE.load(Ordering::Acquire) {
+        apic::send_ipi_all_excluding_self(idt::RESCHED_IPI_VECTOR);
+    }
 }
 
 /// Blocks the current Ring 3 node until woken or `deadline_tick`, then yields CPU.
 pub fn block_current(wait_mask: u64, wait_all: bool, deadline_tick: Option<u64>) {
     hal::without_interrupts(|| {
+        let cpu = smp::current_cpu_idx();
         {
             let mut sched = SCHED.lock();
-            let idx = sched.current_idx;
+            let idx = sched.current_idx[cpu];
             if let Some(task) = sched.tasks.get_mut(idx) {
                 task.state = TaskState::Blocked {
                     wait_mask,
@@ -594,36 +673,68 @@ pub fn yield_now() {
     hal::without_interrupts(schedule_locked_irqs_off);
 }
 
-/// Called from the 100 Hz LAPIC timer IRQ handler (after EOI).
+/// Invoked on remote CPUs by `RESCHED_IPI_VECTOR` to immediately pick woken tasks or vacate killed tasks.
+pub fn on_resched_ipi() {
+    if !SCHED_ACTIVE.load(Ordering::Acquire) {
+        return;
+    }
+    let cpu = smp::current_cpu_idx();
+    let should_resched = {
+        let sched = SCHED.lock();
+        let cur = sched.current_idx[cpu];
+        sched
+            .tasks
+            .get(cur)
+            .is_some_and(|t| !t.is_user || t.state == TaskState::Dead || t.state == TaskState::Paused)
+    };
+    if should_resched {
+        schedule_locked_irqs_off();
+    }
+}
+
+/// Called from the 100 Hz LAPIC timer IRQ handler (after EOI) on every online CPU.
 pub fn on_timer_tick(now_ticks: u64) {
     if !SCHED_ACTIVE.load(Ordering::Acquire) {
         return;
     }
 
+    let cpu = smp::current_cpu_idx();
     let should_resched = {
         let mut sched = SCHED.lock();
         let mut woke_any = false;
-        for task in sched.tasks.iter_mut() {
-            if let TaskState::Blocked {
-                deadline_tick: Some(deadline),
-                ..
-            } = task.state
-                && now_ticks >= deadline
-            {
-                task.state = TaskState::Ready;
-                woke_any = true;
+        if cpu == 0 {
+            for task in sched.tasks.iter_mut() {
+                if let TaskState::Blocked {
+                    deadline_tick: Some(deadline),
+                    ..
+                } = task.state
+                    && now_ticks >= deadline
+                {
+                    task.state = TaskState::Ready;
+                    woke_any = true;
+                }
             }
         }
 
-        let cur = sched.current_idx;
+        let cur = sched.current_idx[cpu];
+        let mut cur_is_user = false;
+        let mut cur_force_switch = false;
         if let Some(cur_task) = sched.tasks.get_mut(cur) {
             cur_task.cpu_ticks = cur_task.cpu_ticks.saturating_add(1);
+            cur_is_user = cur_task.is_user;
+            if cur_is_user && cpu > 0 {
+                AP_USER_TICKS.fetch_add(1, Ordering::Relaxed);
+            }
+            cur_force_switch =
+                cur_task.state == TaskState::Dead || cur_task.state == TaskState::Paused;
         }
-        if sched.slice_remaining > 1 {
-            sched.slice_remaining -= 1;
-            woke_any && !sched.tasks[cur].is_user
+        if cur_force_switch {
+            true
+        } else if sched.slice_remaining[cpu] > 1 {
+            sched.slice_remaining[cpu] -= 1;
+            (!cur_is_user) || (woke_any && !cur_is_user)
         } else {
-            sched.slice_remaining = sched.tasks[cur].qos.quantum_ticks();
+            sched.slice_remaining[cpu] = sched.tasks[cur].qos.quantum_ticks();
             true
         }
     };
@@ -633,27 +744,48 @@ pub fn on_timer_tick(now_ticks: u64) {
     }
 }
 
+/// Completes the outgoing task's transition from `SwitchingOut` -> `Ready` after `switch_context`
+/// has safely saved its registers and switched to the incoming task's kernel stack.
+fn finish_task_switch() {
+    let cpu = smp::current_cpu_idx();
+    let mut sched = SCHED.lock();
+    if let Some(prev_idx) = sched.pending_release[cpu].take()
+        && let Some(prev) = sched.tasks.get_mut(prev_idx)
+    {
+        prev.active_cpus_mask &= !(1u64 << cpu);
+        if prev.state == TaskState::SwitchingOut {
+            prev.state = TaskState::Ready;
+        }
+    }
+}
+
+extern "C" fn finish_task_switch_trampoline() {
+    finish_task_switch();
+}
+
 /// Terminates the currently faulting Ring 3 task, reclaims its owned frames, and switches away.
 pub fn kill_current_user_task() -> ! {
     hal::disable_interrupts();
+    let cpu = smp::current_cpu_idx();
     let (dead_node_id, dead_node_name, switch) = {
         let mut sched = SCHED.lock();
-        let cur = sched.current_idx;
+        let cur = sched.current_idx[cpu];
+        let idle = sched.idle_idx[cpu];
         let mut dead_id = NodeId(0);
         let mut dead_name = String::new();
         if let Some(task) = sched.tasks.get_mut(cur)
             && task.is_user
         {
             task.state = TaskState::Dead;
-            task.active_cpus_mask = 0;
+            task.active_cpus_mask &= !(1u64 << cpu);
             dead_id = task.node_id;
             dead_name = task.name.clone();
         }
-        let next = pick_next_task(&sched, cur).unwrap_or(0);
-        sched.current_idx = next;
-        sched.slice_remaining = sched.tasks[next].qos.quantum_ticks();
+        let next = pick_next_task(&sched, cur, cpu).unwrap_or(idle);
+        sched.current_idx[cpu] = next;
+        sched.slice_remaining[cpu] = sched.tasks[next].qos.quantum_ticks();
         sched.tasks[next].state = TaskState::Running;
-        sched.tasks[next].active_cpus_mask = 1;
+        sched.tasks[next].active_cpus_mask |= 1u64 << cpu;
         let next_task = &sched.tasks[next];
         gdt::apply_io_caps(&next_task.io_caps);
         (
@@ -699,13 +831,14 @@ fn schedule_locked_irqs_off() {
         return;
     }
 
+    let cpu = smp::current_cpu_idx();
     let transition = {
         let mut sched = SCHED.lock();
         if sched.tasks.len() <= 1 {
             return;
         }
-        let cur = sched.current_idx;
-        let Some(next) = pick_next_task(&sched, cur) else {
+        let cur = sched.current_idx[cpu];
+        let Some(next) = pick_next_task(&sched, cur, cpu) else {
             return;
         };
         if next == cur {
@@ -713,13 +846,13 @@ fn schedule_locked_irqs_off() {
         }
 
         if sched.tasks[cur].state == TaskState::Running {
-            sched.tasks[cur].state = TaskState::Ready;
+            sched.tasks[cur].state = TaskState::SwitchingOut;
         }
-        sched.tasks[cur].active_cpus_mask = 0;
+        sched.pending_release[cpu] = Some(cur);
         sched.tasks[next].state = TaskState::Running;
-        sched.tasks[next].active_cpus_mask = 1;
-        sched.current_idx = next;
-        sched.slice_remaining = sched.tasks[next].qos.quantum_ticks();
+        sched.tasks[next].active_cpus_mask |= 1u64 << cpu;
+        sched.current_idx[cpu] = next;
+        sched.slice_remaining[cpu] = sched.tasks[next].qos.quantum_ticks();
 
         let old_rsp_ptr = &raw mut sched.tasks[cur].saved_rsp;
         let old_fx_ptr = sched.tasks[cur].fxsave.0.as_mut_ptr();
@@ -752,18 +885,26 @@ fn schedule_locked_irqs_off() {
     unsafe {
         switch_context(old_rsp_ptr, new_rsp, old_fx_ptr, new_fx_ptr);
     }
+
+    finish_task_switch();
 }
 
-fn pick_next_task(sched: &Scheduler, current: usize) -> Option<usize> {
+fn pick_next_task(sched: &Scheduler, current: usize, cpu: usize) -> Option<usize> {
     let n = sched.tasks.len();
+    let idle = sched.idle_idx[cpu];
     // QoS-aware round-robin: prefer highest runnable priority tier (0=Realtime .. 3=Background),
-    // rotating fairly starting after `current` within each tier.
+    // rotating fairly starting after `current`, skipping tasks pinned to other CPUs.
     let mut best_idx: Option<usize> = None;
     let mut best_qos = u8::MAX;
     for offset in 1..=n {
         let idx = (current + offset) % n;
         let t = &sched.tasks[idx];
         if t.state == TaskState::Ready {
+            if let Some(pin) = t.pinned_cpu
+                && pin != cpu
+            {
+                continue;
+            }
             let q = t.qos as u8;
             if q < best_qos {
                 best_qos = q;
@@ -779,8 +920,10 @@ fn pick_next_task(sched: &Scheduler, current: usize) -> Option<usize> {
     }
     if sched.tasks[current].state == TaskState::Running {
         Some(current)
-    } else if sched.tasks[0].state != TaskState::Dead {
-        Some(0)
+    } else if sched.tasks[idle].state == TaskState::Ready {
+        Some(idle)
+    } else if current == idle && sched.tasks[idle].state != TaskState::Dead {
+        Some(idle)
     } else {
         None
     }
@@ -835,6 +978,9 @@ unsafe extern "C" fn switch_context_noreturn(new_rsp: u64, new_fx: *const u8) ->
 #[unsafe(naked)]
 unsafe extern "C" fn enter_usermode_trampoline() -> ! {
     naked_asm!(
+        "sub rsp, 8",
+        "call {finish}",
+        "add rsp, 8",
         "xor rax, rax",
         "xor rbx, rbx",
         "xor rcx, rcx",
@@ -851,6 +997,7 @@ unsafe extern "C" fn enter_usermode_trampoline() -> ! {
         "xor r15, r15",
         "mov rdi, {cp_vaddr}",
         "iretq",
+        finish = sym finish_task_switch_trampoline,
         cp_vaddr = const USER_CONTROL_PAGE_VADDR,
     );
 }

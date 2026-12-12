@@ -529,7 +529,9 @@ fn execute_shisho_cmd(req_seq: u32, cmd: &ShishoControlCmd) -> ShishoControlRepl
                 let info = crate::arch::current::cpuid::probe();
                 let mut v = [0u8; 16];
                 v[0..12].copy_from_slice(&info.hypervisor);
-                let meta = u32::from(info.logical_cpus)
+                let online = crate::arch::current::smp::online_cpus() as u16;
+                let cpus = online.max(info.logical_cpus);
+                let meta = u32::from(cpus)
                     | (u32::from(info.family) << 16)
                     | (u32::from(info.model) << 24);
                 v[12..16].copy_from_slice(&meta.to_le_bytes());
