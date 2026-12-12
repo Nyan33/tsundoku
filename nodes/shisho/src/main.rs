@@ -2236,33 +2236,73 @@ pub extern "C" fn _start(cp_ptr: *const ControlPage) -> ! {
     let mut graph = GraphRegistry::new();
     graph.add_node(client.node_id(), "shisho", "supervisor");
 
-    let mut spawned_ids = [NodeId(0); MAX_SATSU_NODES];
+    let mut spawned_ids = [None::<NodeId>; MAX_SATSU_NODES];
+    let has_nic_spec = profile
+        .nodes()
+        .iter()
+        .any(|n| n.caps.contains(SpawnCapFlags::VIRTIO_NET));
+    let mut nic_available = false;
+
     for (idx, spec) in profile.nodes().iter().enumerate() {
-        let id = ctrl
-            .spawn_node(&client, spec.binary.as_str(), spec.caps)
-            .expect("Shisho failed to spawn boot node");
-        spawned_ids[idx] = id;
-        graph.add_node_full(
-            id,
-            spec.name.as_str(),
-            spec.binary.as_str(),
-            spec.subgraph.as_str(),
-            spec.caps,
-            spec.restart,
-        );
+        if spec.binary.as_str() == "net-stack" && has_nic_spec && !nic_available {
+            sys_debug_log("shisho: skipping net-stack (no NIC hardware detected)");
+            continue;
+        }
+
+        match ctrl.spawn_node(&client, spec.binary.as_str(), spec.caps) {
+            Ok(id) => {
+                spawned_ids[idx] = Some(id);
+                if spec.caps.contains(SpawnCapFlags::VIRTIO_NET) {
+                    nic_available = true;
+                }
+                graph.add_node_full(
+                    id,
+                    spec.name.as_str(),
+                    spec.binary.as_str(),
+                    spec.subgraph.as_str(),
+                    spec.caps,
+                    spec.restart,
+                );
+            }
+            Err(_) if spec.binary.as_str() == "blk-virtio" => {
+                sys_debug_log(
+                    "shisho: no VirtIO-Blk disk detected; falling back to Live RAM disk (blk-ram)",
+                );
+                let id = ctrl
+                    .spawn_node(&client, "blk-ram", SpawnCapFlags::empty())
+                    .expect("Shisho failed to spawn blk-ram fallback");
+                spawned_ids[idx] = Some(id);
+                graph.add_node_full(
+                    id,
+                    spec.name.as_str(),
+                    "blk-ram",
+                    spec.subgraph.as_str(),
+                    SpawnCapFlags::empty(),
+                    spec.restart,
+                );
+            }
+            Err(_) if spec.caps.contains(SpawnCapFlags::VIRTIO_NET) => {
+                sys_debug_log("shisho: no VirtIO-Net adapter detected; booting in offline mode");
+            }
+            Err(_) => {
+                panic!("Shisho failed to spawn boot node");
+            }
+        }
     }
 
-    let find_spawned = |name: &str| -> NodeId {
+    let find_spawned = |name: &str| -> Option<NodeId> {
         for (idx, spec) in profile.nodes().iter().enumerate() {
             if spec.name.as_str() == name {
                 return spawned_ids[idx];
             }
         }
-        panic!("node missing from spawned table");
+        None
     };
 
     for wire in profile.wires() {
-        let to_id = find_spawned(wire.to_node.as_str());
+        let Some(to_id) = find_spawned(wire.to_node.as_str()) else {
+            continue;
+        };
         match wire.from {
             WireSource::Irq(gsi) => {
                 let port = ctrl
@@ -2273,7 +2313,9 @@ pub extern "C" fn _start(cp_ptr: *const ControlPage) -> ! {
                 graph.add_wire(port, NodeId(0), gsi as u8, to_id, wire.to_slot);
             }
             WireSource::NodePort { node, slot } => {
-                let from_id = find_spawned(node.as_str());
+                let Some(from_id) = find_spawned(node.as_str()) else {
+                    continue;
+                };
                 let port = ctrl
                     .create_port(&client, wire.schema_id, None)
                     .expect("create typed port");
@@ -2315,12 +2357,12 @@ pub extern "C" fn _start(cp_ptr: *const ControlPage) -> ! {
     if client.is_self_test_mode() {
         let _ = ctrl.spawn_node(&client, "fault-probe", SpawnCapFlags::empty());
 
-        if let Ok(uam_id) = ctrl.spawn_node(&client, "uam-probe", SpawnCapFlags::empty()) {
-            let fb_id = find_spawned("fb-console");
-            if let Ok(uam_port) = ctrl.create_port(&client, schema::FRAMEBUFFER_V1, None) {
-                let _ = ctrl.bind_port(&client, uam_port, uam_id, 0, PortDirection::Output);
-                let _ = ctrl.bind_port(&client, uam_port, fb_id, 3, PortDirection::Input);
-            }
+        if let Ok(uam_id) = ctrl.spawn_node(&client, "uam-probe", SpawnCapFlags::empty())
+            && let Some(fb_id) = find_spawned("fb-console")
+            && let Ok(uam_port) = ctrl.create_port(&client, schema::FRAMEBUFFER_V1, None)
+        {
+            let _ = ctrl.bind_port(&client, uam_port, uam_id, 0, PortDirection::Output);
+            let _ = ctrl.bind_port(&client, uam_port, fb_id, 3, PortDirection::Input);
         }
 
         sys_debug_log("SHISHO_BOOT_GRAPH_READY");

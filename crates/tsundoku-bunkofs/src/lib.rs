@@ -458,6 +458,47 @@ impl<D: BlockDevice> BunkoFs<D> {
         })
     }
 
+    /// Mounts an existing BunkoFS v1 volume, or formats a fresh volume in-place if the
+    /// backing block device is blank / unformatted (e.g. Live ISO RAM disk or brand-new disk).
+    /// Returns `(fs, was_formatted)`.
+    pub fn mount_or_format(
+        mut dev: D,
+        inode_table_blocks: u64,
+        now_ns: u64,
+    ) -> Result<(Self, bool), BunkoError> {
+        let total_blocks = dev.total_blocks();
+        if total_blocks < 16 {
+            return Err(BunkoError::NoSpace);
+        }
+
+        let mut block = [0u8; BLOCK_SIZE];
+        let existing_sb = dev
+            .read_block(0, &mut block)
+            .and_then(|()| Superblock::deserialize(&block))
+            .or_else(|_| {
+                dev.read_block(total_blocks - 1, &mut block)
+                    .and_then(|()| Superblock::deserialize(&block))
+            });
+
+        if let Ok(sb) = existing_sb
+            && sb.total_blocks <= total_blocks
+            && sb.data_start_lba < sb.total_blocks
+        {
+            return Ok((
+                Self {
+                    dev,
+                    sb,
+                    scratch: [0u8; BLOCK_SIZE],
+                    scratch2: [0u8; BLOCK_SIZE],
+                },
+                false,
+            ));
+        }
+
+        let fs = Self::format(dev, inode_table_blocks, now_ns)?;
+        Ok((fs, true))
+    }
+
     pub fn superblock(&self) -> &Superblock {
         &self.sb
     }
@@ -1470,5 +1511,26 @@ mod tests {
             fs.mkdir(ro_cap, "blocked", 21),
             Err(BunkoError::ReadOnly)
         );
+    }
+
+    #[test]
+    fn mount_or_format_formats_blank_disk_and_remounts_existing_volume() {
+        let dev = MemBlockDev::new(256);
+        let (mut fs, formatted) = BunkoFs::mount_or_format(dev, 8, 100).unwrap();
+        assert!(formatted);
+        fs.mkdir(SubtreeCap::ROOT_RW, "/home", 101).unwrap();
+        let (id, _) = fs
+            .open(SubtreeCap::ROOT_RW, "/home/live.txt", true, true, 102)
+            .unwrap();
+        fs.write_inode_bytes(id, 0, b"LIVE_OK", 103).unwrap();
+        fs.sync().unwrap();
+
+        let dev = fs.into_device();
+        let (mut fs2, formatted2) = BunkoFs::mount_or_format(dev, 8, 200).unwrap();
+        assert!(!formatted2);
+        let st = fs2.stat(SubtreeCap::ROOT_RW, "/home/live.txt").unwrap();
+        let mut buf = [0u8; 16];
+        let n = fs2.read_inode_bytes(st.inode_id, 0, &mut buf).unwrap();
+        assert_eq!(&buf[..n], b"LIVE_OK");
     }
 }

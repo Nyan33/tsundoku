@@ -386,9 +386,10 @@ pub extern "C" fn _start(cp_ptr: *const ControlPage) -> ! {
 
     let dev_client = unsafe { ControlPageClient::from_raw(cp_ptr) }.expect("valid ControlPage");
     let raw_dev =
-        PortBlockDev::new(dev_client, blk_out, blk_in, io_page).expect("blk-virtio identify");
+        PortBlockDev::new(dev_client, blk_out, blk_in, io_page).expect("block driver identify");
     let dev = CachedBlockDev::new(raw_dev);
-    let fs_instance = BunkoFs::mount(dev).expect("mount BunkoFS v1 volume");
+    let (fs_instance, was_formatted) =
+        BunkoFs::mount_or_format(dev, 16, 1).expect("mount or format BunkoFS v1 volume");
 
     // Store BunkoFs in static memory to keep Ring 3 stack usage tiny in debug builds.
     let fs: &mut BunkoFs<CachedBlockDev> = unsafe {
@@ -397,6 +398,10 @@ pub extern "C" fn _start(cp_ptr: *const ControlPage) -> ! {
         (*ptr).assume_init_mut()
     };
 
+    if was_formatted {
+        seed_live_volume(fs);
+        sys_debug_log("M5_BUNKOFS_LIVE_FORMATTED");
+    }
     sys_debug_log("M5_BUNKOFS_MOUNTED");
 
     // Active capability subtree for slot 2/3 client (can be narrowed via `MountSubtree`).
@@ -751,6 +756,80 @@ pub extern "C" fn _start(cp_ptr: *const ControlPage) -> ! {
 
         let _ = node_loop.wait_or_poll(&client, wait_mask, u64::MAX, || rpc_in.available() > 0);
     }
+}
+
+fn seed_live_file<D: BlockDevice>(fs: &mut BunkoFs<D>, path: &str, data: &[u8], ts: u64) {
+    if let Ok((id, _)) = fs.open(SubtreeCap::ROOT_RW, path, true, true, ts) {
+        let _ = fs.write_inode_bytes(id, 0, data, ts);
+    }
+}
+
+/// Populates a freshly formatted Live RAM-disk / blank BunkoFS volume with the standard
+/// human-centric directory layout and starter files so Live ISO boots work out of the box.
+fn seed_live_volume<D: BlockDevice>(fs: &mut BunkoFs<D>) {
+    for dir in [
+        "/configs",
+        "/system",
+        "/system/configs",
+        "/apps",
+        "/tmp",
+        "/home",
+        "/home/user",
+        "/home/user/Documents",
+        "/home/user/Scripts",
+        "/home/user/Trash",
+        "/home/guest",
+        "/home/guest/Documents",
+        "/home/guest/Scripts",
+        "/home/guest/Trash",
+    ] {
+        let _ = fs.mkdir(SubtreeCap::ROOT_RW, dir, 2);
+    }
+
+    seed_live_file(
+        fs,
+        "/home/user/welcome.txt",
+        b"Welcome to Tsundoku OS Live Mode (BunkoFS v2 on in-memory RAM disk)!\n\
+          No external VirtIO-Blk disk was attached, so Tsundoku auto-formatted a 4 MiB RAM volume.\n\
+          Try 'fastfetch', 'tree', 'top', 'nmtui', 'fude Documents/guide.txt', or 'help'.\n",
+        10,
+    );
+    seed_live_file(
+        fs,
+        "/home/user/notes.txt",
+        b"Tsundoku OS Notes (Live Session):\n\
+          - Hon: Ring 0 graph microkernel\n\
+          - Shisho: Patchbay supervisor with live hardware fallback\n\
+          - BunkoFS: 64-bit capability filesystem\n\
+          - Yomi: Graph-native multi-user shell\n",
+        11,
+    );
+    seed_live_file(
+        fs,
+        "/home/user/Documents/guide.txt",
+        b"Tsundoku OS Quick Guide:\n\
+          - Login accounts: 'user' (password: 'tsundoku', admin) or 'guest' (empty password)\n\
+          - rm <file> moves files safely into /Trash (use 'trash' and 'restore <file>')\n\
+          - top shows Activity Monitor (QoS, RAM, CPU ticks, syscalls)\n\
+          - qos <node> <rt|ui|def|bg> changes live scheduler priority\n\
+          - pause/resume <node> puts any Ring 3 node into App Nap\n\
+          - nmtui configures DHCP/Static IP, custom DNS, and Wi-Fi (enable VirtIO-Net in VM settings)\n",
+        12,
+    );
+    seed_live_file(
+        fs,
+        "/home/user/Scripts/demo.yomi",
+        b"# Sample Yomi script in /Scripts\necho \"System date: $(date)\"\necho \"Files in /Documents:\"\nls /Documents\n",
+        13,
+    );
+    seed_live_file(
+        fs,
+        "/home/guest/readme.txt",
+        b"Welcome, guest! You have a standard (non-admin) capability profile.\n\
+          Try 'fastfetch', 'top', 'tree', 'whoami', 'id', or 'su user tsundoku' for admin access.\n",
+        14,
+    );
+    let _ = fs.sync();
 }
 
 fn format_u64_dec(mut val: u64, buf: &mut [u8; 20]) -> &[u8] {

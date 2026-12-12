@@ -4,8 +4,9 @@
 //! Ring 3 RAM block device fallback node (`blk-ram`).
 //!
 //! Implements the exact same Zero-Copy ownership-ping-pong `schema::BLK_IO_V1` protocol
-//! as `blk-virtio`, backed by 128 x 4 KiB (512 KiB) in-memory storage for diskless tests.
+//! as `blk-virtio`, backed by 1024 x 4 KiB (4 MiB) in-memory storage for Live ISO / diskless boots.
 
+use core::mem::MaybeUninit;
 use core::panic::PanicInfo;
 
 use tsundoku_node::{
@@ -14,8 +15,8 @@ use tsundoku_node::{
     WaitMask, schema, send_pages, sys_debug_log,
 };
 
-const RAM_BLOCKS: usize = 128; // 512 KiB
-static mut RAM_STORAGE: [[u8; PAGE_SIZE]; RAM_BLOCKS] = [[0u8; PAGE_SIZE]; RAM_BLOCKS];
+const RAM_BLOCKS: usize = 1024; // 4 MiB Live RAM disk
+static mut RAM_STORAGE: MaybeUninit<[[u8; PAGE_SIZE]; RAM_BLOCKS]> = MaybeUninit::uninit();
 
 fn push_reply(client: &ControlPageClient, out: &mut RingWriter, slot: MsgSlot) {
     loop {
@@ -39,7 +40,7 @@ pub extern "C" fn _start(cp_ptr: *const ControlPage) -> ! {
     let mut req_in = client.wait_open_reader(0);
     let mut rep_out = client.wait_open_writer(1);
 
-    sys_debug_log("blk-ram ready (512 KiB)");
+    sys_debug_log("blk-ram ready (4 MiB Live RAM disk)");
 
     let wait_mask = WaitMask::bit(0).unwrap();
     let node_loop = NodeLoop::new(64);
@@ -71,7 +72,9 @@ pub extern "C" fn _start(cp_ptr: *const ControlPage) -> ! {
                                 )
                             };
                             for i in 0..pages {
-                                let blk = unsafe { &RAM_STORAGE[lba + i] };
+                                let blk = unsafe {
+                                    &(*(&raw const RAM_STORAGE).cast::<[[u8; PAGE_SIZE]; RAM_BLOCKS]>())[lba + i]
+                                };
                                 dst[i * PAGE_SIZE..(i + 1) * PAGE_SIZE].copy_from_slice(blk);
                             }
                             true
@@ -84,7 +87,9 @@ pub extern "C" fn _start(cp_ptr: *const ControlPage) -> ! {
                                 )
                             };
                             for i in 0..pages {
-                                let blk = unsafe { &mut RAM_STORAGE[lba + i] };
+                                let blk = unsafe {
+                                    &mut (*(&raw mut RAM_STORAGE).cast::<[[u8; PAGE_SIZE]; RAM_BLOCKS]>())[lba + i]
+                                };
                                 blk.copy_from_slice(&src[i * PAGE_SIZE..(i + 1) * PAGE_SIZE]);
                             }
                             true

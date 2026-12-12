@@ -172,8 +172,9 @@ pub fn init_ioapic_irq1() -> Result<(), &'static str> {
     IOAPIC_VIRT_BASE.store(virt, Ordering::Release);
 
     // Redirection table entry for GSI 1 lives at register indices 0x12 (low) and 0x13 (high).
-    // Edge-triggered, active-high, physical destination LAPIC ID 0, unmasked.
-    ioapic_write(0x13, 0);
+    // Edge-triggered, active-high, physical destination = BSP LAPIC ID, unmasked.
+    let bsp_lapic_id = u32::from(current_lapic_id());
+    ioapic_write(0x13, bsp_lapic_id << 24);
     ioapic_write(0x12, u32::from(IRQ1_VECTOR));
     Ok(())
 }

@@ -165,6 +165,59 @@ jobs:
           fi
           echo "[OK] Bootable ISO verified in QEMU (UEFI + 2-core SMP + BunkoFS + DHCP + Yomi)"
 
+      - name: Smoke-test pure Live ISO boot (VirtualBox-style: no disk, no NIC, 1 CPU)
+        run: |
+          set -euo pipefail
+          OVMF_CODE=""
+          for cand in /usr/share/OVMF/OVMF_CODE_4M.fd /usr/share/OVMF/OVMF_CODE.fd /usr/share/edk2/ovmf/OVMF_CODE.fd; do
+            if [ -f "$cand" ]; then
+              OVMF_CODE="$cand"
+              break
+            fi
+          done
+          rm -f target/iso-live-smoke.log
+
+          qemu-system-x86_64 \
+            -machine q35 \
+            -cpu max \
+            -smp 1 \
+            -m 256M \
+            -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" \
+            -cdrom target/tsundoku-os-x86_64.iso \
+            -nic none \
+            -display none \
+            -serial file:target/iso-live-smoke.log \
+            -no-reboot &
+          QEMU_PID=$!
+
+          SUCCESS=0
+          for _ in $(seq 1 50); do
+            if [ -f target/iso-live-smoke.log ] \
+              && grep -q "blk-ram ready" target/iso-live-smoke.log \
+              && grep -q "M5_BUNKOFS_LIVE_FORMATTED" target/iso-live-smoke.log \
+              && grep -q "yomi interactive shell ready" target/iso-live-smoke.log; then
+              SUCCESS=1
+              break
+            fi
+            if ! kill -0 "$QEMU_PID" 2>/dev/null; then
+              break
+            fi
+            sleep 0.5
+          done
+
+          kill "$QEMU_PID" 2>/dev/null || true
+          wait "$QEMU_PID" 2>/dev/null || true
+
+          echo "--- Live ISO (Diskless / Offline) Serial Log ---"
+          cat target/iso-live-smoke.log || true
+          echo "------------------------------------------------"
+
+          if [ "$SUCCESS" -ne 1 ]; then
+            echo "Live ISO smoke test failed: expected blk-ram fallback + auto-format + yomi ready" >&2
+            exit 1
+          fi
+          echo "[OK] Pure Live ISO verified (diskless RAM-disk fallback + offline mode + 1 CPU)"
+
       - name: Generate SHA-256 checksums
         run: |
           (cd target && sha256sum tsundoku-os-x86_64.iso bunko.img > SHA256SUMS.txt)
@@ -193,12 +246,19 @@ jobs:
           prerelease: true
           make_latest: true
           body: |
-            Automated bootable ISO build from `main` (`${{ github.sha }}`), verified with:
+            Automated bootable **Live ISO** build from `main` (`${{ github.sha }}`), verified with:
             - Host unit tests (`cargo test`) & `clippy -D warnings`
             - Headless 2-core SMP QEMU self-test oracle (M1–M8.5)
-            - Live UEFI QEMU ISO boot smoke test (`Yomi` + `BunkoFS` + `VirtIO-Net` DHCP)
+            - Full UEFI ISO boot smoke test (`Yomi` + `BunkoFS` + `VirtIO-Net` DHCP)
+            - Pure Live ISO boot smoke test (no disk image, no NIC, 1 CPU → 4 MiB RAM disk auto-format)
 
-            ### Quick Run in QEMU
+            ### Plug-and-Play in VirtualBox / VMware (Live Mode — only `.iso` needed!)
+            Just attach `tsundoku-os-x86_64.iso` as a CD/DVD optical drive (256+ MiB RAM, BIOS or UEFI) and boot!
+            - Without a VirtIO-Blk disk, Tsundoku automatically boots into a 4 MiB in-memory **BunkoFS Live RAM disk**.
+            - For networking in VirtualBox, switch **Network → Advanced → Adapter Type** to **Paravirtualized Network (virtio-net)**.
+            - Default login: `user` / password `tsundoku` (admin), or `guest` (empty password).
+
+            ### Full Persistent Run in QEMU (with `bunko.img` + VirtIO-Net)
             ```bash
             qemu-system-x86_64 -machine q35 -cpu max -smp 2 -m 256M \
               -drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE.fd \

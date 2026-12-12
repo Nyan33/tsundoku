@@ -15,6 +15,7 @@ static SERIAL1: Mutex<SerialPort> = Mutex::new(SerialPort::new(COM1_PORT));
 
 pub struct SerialPort {
     base: u16,
+    hw_present: bool,
     dmesg: [u8; DMESG_CAP],
     dmesg_head: usize,
     dmesg_len: usize,
@@ -24,6 +25,7 @@ impl SerialPort {
     const fn new(base: u16) -> Self {
         Self {
             base,
+            hw_present: false,
             dmesg: [0u8; DMESG_CAP],
             dmesg_head: 0,
             dmesg_len: 0,
@@ -56,8 +58,14 @@ impl SerialPort {
     }
 
     fn init(&mut self) {
-        // SAFETY: Standard PC COM1 (0x3F8..0x3FF) 16550 UART programming.
+        // SAFETY: Standard PC COM1 (0x3F8..0x3FF) 16550 UART programming & floating-bus probe.
         unsafe {
+            // Probe for floating bus (`0xFF` on LSR indicates no COM1 hardware present, e.g. VirtualBox default/bare metal).
+            let probe_lsr = Port::<u8>::new(self.base + 5).read();
+            if probe_lsr == 0xFF {
+                self.hw_present = false;
+                return;
+            }
             Port::<u8>::new(self.base + 1).write(0x00); // Disable all interrupts
             Port::<u8>::new(self.base + 3).write(0x80); // Enable DLAB (set baud rate divisor)
             Port::<u8>::new(self.base).write(0x01); // Divisor low byte: 115200 baud
@@ -65,17 +73,23 @@ impl SerialPort {
             Port::<u8>::new(self.base + 3).write(0x03); // 8 bits, no parity, 1 stop bit
             Port::<u8>::new(self.base + 2).write(0xC7); // Enable FIFO, clear, 14-byte threshold
             Port::<u8>::new(self.base + 4).write(0x0B); // IRQs enabled, RTS/DSR set
+            // Verify LSR is not stuck at 0xFF or 0x00 with TX never ready.
+            let after_lsr = Port::<u8>::new(self.base + 5).read();
+            self.hw_present = after_lsr != 0xFF && (after_lsr & LSR_TX_EMPTY) != 0;
         }
     }
 
     fn is_tx_empty(&self) -> bool {
         // SAFETY: Reading UART Line Status Register (base + 5).
         let lsr = unsafe { Port::<u8>::new(self.base + 5).read() };
-        (lsr & LSR_TX_EMPTY) != 0
+        lsr != 0xFF && (lsr & LSR_TX_EMPTY) != 0
     }
 
     fn write_byte(&mut self, byte: u8) {
         self.record_dmesg(byte);
+        if !self.hw_present {
+            return;
+        }
         if byte == b'\n' {
             self.write_raw_byte(b'\r');
         }
@@ -83,7 +97,12 @@ impl SerialPort {
     }
 
     fn write_raw_byte(&mut self, byte: u8) {
+        let mut spins = 0u32;
         while !self.is_tx_empty() {
+            spins += 1;
+            if spins >= 4096 {
+                return;
+            }
             core::hint::spin_loop();
         }
         // SAFETY: Writing byte to UART THR after LSR TX-empty check.

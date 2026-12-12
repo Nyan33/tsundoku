@@ -97,8 +97,15 @@ pub extern "C" fn _start(cp_ptr: *const ControlPage) -> ! {
     let mut irq_in = client.wait_open_reader(0);
     let mut key_out = client.wait_open_writer(1);
 
-    // Verify hardware IoPortCap(0x64) access succeeds cleanly in Ring 3.
-    let _status = unsafe { inb(PS2_STATUS_PORT) };
+    // Verify hardware IoPortCap(0x64) access and drain any stale firmware bytes from i8042
+    // so edge-triggered IRQ1 fires cleanly on VirtualBox/UEFI and real hardware.
+    for _ in 0..16 {
+        let status = unsafe { inb(PS2_STATUS_PORT) };
+        if status == 0xFF || (status & 1) == 0 {
+            break;
+        }
+        let _ = unsafe { inb(PS2_DATA_PORT) };
+    }
     sys_debug_log("kbd-ps2 ready (IoPortCap 0x60/0x64 verified)");
 
     let wait_mask = WaitMask::bit(0).unwrap();
