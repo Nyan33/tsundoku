@@ -829,6 +829,51 @@ impl BannerFrameMeta {
     }
 }
 
+/// Scheduler Quality-of-Service (QoS) class modeled after macOS Darwin/XNU tiers.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum NodeQos {
+    /// Time-critical input/audio/driver threads (4-tick quantum, highest priority).
+    Realtime = 0,
+    /// User-facing interactive UI/console/shell threads (3-tick quantum).
+    Interactive = 1,
+    /// Standard service nodes (2-tick quantum).
+    #[default]
+    Default = 2,
+    /// Energy-saving background / App Nap tier (1-tick quantum, lowest priority).
+    Background = 3,
+}
+
+impl NodeQos {
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Realtime),
+            1 => Some(Self::Interactive),
+            2 => Some(Self::Default),
+            3 => Some(Self::Background),
+            _ => None,
+        }
+    }
+
+    pub const fn quantum_ticks(self) -> u64 {
+        match self {
+            Self::Realtime => 4,
+            Self::Interactive => 3,
+            Self::Default => 2,
+            Self::Background => 1,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Realtime => "Realtime",
+            Self::Interactive => "Interactive",
+            Self::Default => "Default",
+            Self::Background => "AppNap/Bg",
+        }
+    }
+}
+
 /// Supervisor control command opcode sent by `Shisho` over `tsundoku.control.v1`.
 #[repr(u16)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -844,6 +889,9 @@ pub enum ControlOp {
     QuerySysInfo = 9,
     ReadKernelLog = 10,
     GetEntropy = 11,
+    SetNodeQos = 12,
+    SetNodePaused = 13,
+    QueryNodeStats = 14,
 }
 
 impl ControlOp {
@@ -860,6 +908,9 @@ impl ControlOp {
             9 => Some(Self::QuerySysInfo),
             10 => Some(Self::ReadKernelLog),
             11 => Some(Self::GetEntropy),
+            12 => Some(Self::SetNodeQos),
+            13 => Some(Self::SetNodePaused),
+            14 => Some(Self::QueryNodeStats),
             _ => None,
         }
     }
@@ -1722,6 +1773,39 @@ impl ShishoControlCmd {
             flags: 0,
             arg_u32: 0,
             arg0: 0,
+            arg1: 0,
+            name: [0; 24],
+        }
+    }
+
+    pub const fn set_node_qos(node_id: NodeId, qos: NodeQos) -> Self {
+        Self {
+            op: ControlOp::SetNodeQos as u16,
+            flags: 0,
+            arg_u32: qos as u32,
+            arg0: node_id.0,
+            arg1: 0,
+            name: [0; 24],
+        }
+    }
+
+    pub const fn set_node_paused(node_id: NodeId, paused: bool) -> Self {
+        Self {
+            op: ControlOp::SetNodePaused as u16,
+            flags: 0,
+            arg_u32: if paused { 1 } else { 0 },
+            arg0: node_id.0,
+            arg1: 0,
+            name: [0; 24],
+        }
+    }
+
+    pub const fn query_node_stats(node_id: NodeId) -> Self {
+        Self {
+            op: ControlOp::QueryNodeStats as u16,
+            flags: 0,
+            arg_u32: 0,
+            arg0: node_id.0,
             arg1: 0,
             name: [0; 24],
         }

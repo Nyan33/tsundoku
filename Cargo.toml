@@ -54,3 +54,8 @@ tsundoku-tui = { path = "crates/tsundoku-tui" }
 tsundoku-fude = { path = "crates/tsundoku-fude" }
 tsundoku-yomi = { path = "crates/tsundoku-yomi" }
 tsundoku-node = { path = "crates/tsundoku-node" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

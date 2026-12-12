@@ -15,12 +15,12 @@ use core::panic::PanicInfo;
 use tsundoku_bunkofs::crc32c;
 use tsundoku_node::{
     AbiError, ControlPage, ControlPageClient, FsDeltaEvent, FsDeltaKind, FsRpcOp, FsRpcPageMeta,
-    FsRpcReply, FsRpcRequest, KeyEventPayload, KeyModifiers, MsgFlags, MsgSlot, NodeId,
+    FsRpcReply, FsRpcRequest, KeyEventPayload, KeyModifiers, MsgFlags, MsgSlot, NodeId, NodeQos,
     OwnedPagePool, OwnedPageSpan, PAGE_SIZE, PagePerms, PciDeviceMeta, PortDirection, PortId,
     PortState, RingReader, RingWriter, SchemaId, ShishoControlCmd, ShishoControlReply,
     SpawnCapFlags, SyncFlags, WaitMask, schema, send_pages, sys_debug_log,
 };
-use tsundoku_satsu::{MAX_SATSU_NODES, WireSource, parse_satsu};
+use tsundoku_satsu::{MAX_SATSU_NODES, RestartPolicy, WireSource, parse_satsu};
 
 struct ControlClient {
     cmd_out: RingWriter,
@@ -185,6 +185,43 @@ impl ControlClient {
     fn get_entropy(&mut self, client: &ControlPageClient) -> (u64, u64) {
         self.call_pair(client, ShishoControlCmd::get_entropy())
             .unwrap_or((0, 0))
+    }
+
+    fn set_node_qos(
+        &mut self,
+        client: &ControlPageClient,
+        node: NodeId,
+        qos: NodeQos,
+    ) -> Result<(), AbiError> {
+        self.call(client, ShishoControlCmd::set_node_qos(node, qos))?;
+        Ok(())
+    }
+
+    fn set_node_paused(
+        &mut self,
+        client: &ControlPageClient,
+        node: NodeId,
+        paused: bool,
+    ) -> Result<(), AbiError> {
+        self.call(client, ShishoControlCmd::set_node_paused(node, paused))?;
+        Ok(())
+    }
+
+    /// Returns `(cpu_ticks, syscalls, owned_pages, qos, state_code)`.
+    fn query_node_stats(
+        &mut self,
+        client: &ControlPageClient,
+        node: NodeId,
+    ) -> Option<(u64, u64, u64, NodeQos, u8)> {
+        let (v0, v1) = self
+            .call_pair(client, ShishoControlCmd::query_node_stats(node))
+            .ok()?;
+        let cpu_ticks = v0 & 0xFFFF_FFFF;
+        let syscalls = v0 >> 32;
+        let owned_pages = v1 & 0xFFFF_FFFF;
+        let qos = NodeQos::from_u8(((v1 >> 32) & 0xFF) as u8).unwrap_or(NodeQos::Default);
+        let state_code = ((v1 >> 40) & 0xFF) as u8;
+        Some((cpu_ticks, syscalls, owned_pages, qos, state_code))
     }
 }
 
@@ -757,8 +794,13 @@ struct LiveNode {
     id: NodeId,
     name: [u8; 24],
     name_len: usize,
+    binary: [u8; 24],
+    bin_len: usize,
     subgraph: [u8; 16],
     sub_len: usize,
+    caps: SpawnCapFlags,
+    restart: RestartPolicy,
+    restarts: u32,
     active: bool,
 }
 
@@ -767,8 +809,13 @@ impl LiveNode {
         id: NodeId(0),
         name: [0; 24],
         name_len: 0,
+        binary: [0; 24],
+        bin_len: 0,
         subgraph: [0; 16],
         sub_len: 0,
+        caps: SpawnCapFlags::empty(),
+        restart: RestartPolicy::Never,
+        restarts: 0,
         active: false,
     };
 
@@ -818,19 +865,98 @@ impl GraphRegistry {
     }
 
     fn add_node(&mut self, id: NodeId, name: &str, subgraph: &str) {
+        self.add_node_full(id, name, name, subgraph, SpawnCapFlags::empty(), RestartPolicy::Never);
+    }
+
+    fn add_node_full(
+        &mut self,
+        id: NodeId,
+        name: &str,
+        binary: &str,
+        subgraph: &str,
+        caps: SpawnCapFlags,
+        restart: RestartPolicy,
+    ) {
         for slot in &mut self.nodes {
             if !slot.active {
                 let nb = name.as_bytes();
                 let nlen = nb.len().min(24);
+                let bb = binary.as_bytes();
+                let blen = bb.len().min(24);
                 let sb = subgraph.as_bytes();
                 let slen = sb.len().min(16);
                 slot.id = id;
                 slot.name[..nlen].copy_from_slice(&nb[..nlen]);
                 slot.name_len = nlen;
+                slot.binary[..blen].copy_from_slice(&bb[..blen]);
+                slot.bin_len = blen;
                 slot.subgraph[..slen].copy_from_slice(&sb[..slen]);
                 slot.sub_len = slen;
+                slot.caps = caps;
+                slot.restart = restart;
+                slot.restarts = 0;
                 slot.active = true;
                 return;
+            }
+        }
+    }
+
+    /// Re-spawns a dead node (launchd-style Watchdog) and transparently rewires all its ports.
+    fn respawn_node(
+        &mut self,
+        client: &ControlPageClient,
+        ctrl: &mut ControlClient,
+        node_idx: usize,
+    ) -> Option<NodeId> {
+        let old_id = self.nodes[node_idx].id;
+        let caps = self.nodes[node_idx].caps;
+        let mut bin_copy = [0u8; 24];
+        let blen = self.nodes[node_idx].bin_len;
+        bin_copy[..blen].copy_from_slice(&self.nodes[node_idx].binary[..blen]);
+        let bin_str = core::str::from_utf8(&bin_copy[..blen]).unwrap_or("");
+        if bin_str.is_empty() {
+            return None;
+        }
+
+        for w in &self.wires {
+            if w.active && (w.from_node == old_id || w.to_node == old_id) {
+                let _ = ctrl.set_port_state(client, w.port_id, PortState::Paused);
+            }
+        }
+        let new_id = ctrl.spawn_node(client, bin_str, caps).ok()?;
+        for w in &mut self.wires {
+            if !w.active {
+                continue;
+            }
+            if w.from_node == old_id {
+                let _ = ctrl.rewire_port(client, w.port_id, new_id, w.from_slot, PortDirection::Output);
+                w.from_node = new_id;
+                let _ = ctrl.set_port_state(client, w.port_id, PortState::Active);
+            }
+            if w.to_node == old_id {
+                let _ = ctrl.rewire_port(client, w.port_id, new_id, w.to_slot, PortDirection::Input);
+                w.to_node = new_id;
+                let _ = ctrl.set_port_state(client, w.port_id, PortState::Active);
+            }
+        }
+        self.nodes[node_idx].id = new_id;
+        self.nodes[node_idx].restarts = self.nodes[node_idx].restarts.saturating_add(1);
+        Some(new_id)
+    }
+
+    /// Checks all managed nodes and auto-restarts any dead `Always` / `OnCrash` service.
+    fn poll_watchdog(&mut self, client: &ControlPageClient, ctrl: &mut ControlClient) {
+        let self_id = client.node_id();
+        for idx in 0..self.nodes.len() {
+            if !self.nodes[idx].active || self.nodes[idx].id == self_id {
+                continue;
+            }
+            if matches!(
+                self.nodes[idx].restart,
+                RestartPolicy::Always | RestartPolicy::OnCrash
+            ) && !ctrl.is_node_alive(client, self.nodes[idx].id)
+            {
+                let _ = self.respawn_node(client, ctrl, idx);
             }
         }
     }
@@ -1220,6 +1346,160 @@ fn handle_shell_command(
                 out.push_str("ERR unknown node for swap\n");
             }
         }
+        "top" | "monitor" => {
+            let (total_f, free_f) = ctrl.query_sysinfo(client, 0);
+            let (up_ms, tsc_mhz) = ctrl.query_sysinfo(client, 1);
+            let (zc_pages, active_n) = ctrl.query_sysinfo(client, 2);
+            let used_mib = ((total_f.saturating_sub(free_f)) * 4) / 1024;
+            let total_mib = (total_f * 4) / 1024;
+
+            out.push_str("\x1b[1;36mTsundoku Activity Monitor (Shisho + Hon QoS)\x1b[0m  up ");
+            out.push_u64(up_ms / 1000);
+            out.push_str("s | CPU ~");
+            out.push_u64(tsc_mhz);
+            out.push_str(" MHz | RAM ");
+            out.push_u64(used_mib);
+            out.push_str("/");
+            out.push_u64(total_mib);
+            out.push_str(" MiB | Nodes ");
+            out.push_u64(active_n);
+            out.push_str(" | ZC ");
+            out.push_u64(zc_pages);
+            out.push_str("p\n");
+            out.push_str("\x1b[7mID  NODE            STATE    QOS          TICKS    RAM(KiB)  SYSCALLS  RESTARTS\x1b[0m\n");
+
+            for n in &graph.nodes {
+                if !n.active {
+                    continue;
+                }
+                let (ticks, syscalls, pages, qos, st_code) = ctrl
+                    .query_node_stats(client, n.id)
+                    .unwrap_or((0, 0, 0, NodeQos::Default, 4));
+                let state_s = match st_code {
+                    0 => "Ready  ",
+                    1 => "Run    ",
+                    2 => "Sleep  ",
+                    3 => "AppNap ",
+                    _ => "Dead   ",
+                };
+                out.push_u64(n.id.0);
+                out.push_str(if n.id.0 < 10 { "   " } else { "  " });
+                out.push_str(n.name_str());
+                for _ in 0..16usize.saturating_sub(n.name_len) {
+                    out.push_str(" ");
+                }
+                out.push_str(state_s);
+                out.push_str("  ");
+                let qos_color = match qos {
+                    NodeQos::Realtime => "\x1b[1;31m",
+                    NodeQos::Interactive => "\x1b[1;36m",
+                    NodeQos::Default => "\x1b[0m",
+                    NodeQos::Background => "\x1b[90m",
+                };
+                out.push_str(qos_color);
+                let qs = qos.as_str();
+                out.push_str(qs);
+                out.push_str("\x1b[0m");
+                for _ in 0..13usize.saturating_sub(qs.len()) {
+                    out.push_str(" ");
+                }
+                out.push_u64(ticks);
+                out.push_str("       ");
+                out.push_u64(pages * 4);
+                out.push_str("       ");
+                out.push_u64(syscalls);
+                out.push_str("         ");
+                out.push_u64(u64::from(n.restarts));
+                out.push_str("\n");
+            }
+        }
+        "qos" => {
+            let target = parts.next().unwrap_or("");
+            let tier = parts.next().unwrap_or("");
+            let parsed = match tier {
+                "rt" | "realtime" => Some(NodeQos::Realtime),
+                "ui" | "interactive" => Some(NodeQos::Interactive),
+                "def" | "default" => Some(NodeQos::Default),
+                "bg" | "background" | "appnap" => Some(NodeQos::Background),
+                _ => None,
+            };
+            if let (Some(id), Some(qos)) = (graph.find_node(target), parsed) {
+                if ctrl.set_node_qos(client, id, qos).is_ok() {
+                    out.push_str("OK set QoS of ");
+                    out.push_str(target);
+                    out.push_str(" -> ");
+                    out.push_str(qos.as_str());
+                    out.push_str("\n");
+                } else {
+                    out.push_str("ERR set_node_qos failed\n");
+                }
+            } else {
+                out.push_str("usage: qos <node> <rt|interactive|default|bg>\n");
+            }
+        }
+        "pause" | "resume" => {
+            let target = parts.next().unwrap_or("");
+            let do_pause = verb == "pause";
+            if let Some(id) = graph.find_node(target) {
+                if id == client.node_id() {
+                    out.push_str("ERR cannot pause supervisor shisho\n");
+                } else if ctrl.set_node_paused(client, id, do_pause).is_ok() {
+                    out.push_str(if do_pause {
+                        "OK paused (AppNap) "
+                    } else {
+                        "OK resumed "
+                    });
+                    out.push_str(target);
+                    out.push_str("\n");
+                } else {
+                    out.push_str("ERR set_node_paused failed\n");
+                }
+            } else {
+                out.push_str("usage: pause|resume <node>\n");
+            }
+        }
+        "kill" => {
+            let target = parts.next().unwrap_or("");
+            if let Some(idx) = graph
+                .nodes
+                .iter()
+                .position(|n| n.active && n.name_str() == target)
+            {
+                let id = graph.nodes[idx].id;
+                if id == client.node_id() {
+                    out.push_str("ERR cannot kill supervisor shisho\n");
+                } else if ctrl.destroy_node(client, id).is_ok() {
+                    if matches!(
+                        graph.nodes[idx].restart,
+                        RestartPolicy::Always | RestartPolicy::OnCrash
+                    ) {
+                        if let Some(new_id) = graph.respawn_node(client, ctrl, idx) {
+                            out.push_str("OK killed ");
+                            out.push_str(target);
+                            out.push_str("; launchd watchdog auto-restarted -> node ");
+                            out.push_u64(new_id.0);
+                            out.push_str(" (restarts=");
+                            out.push_u64(u64::from(graph.nodes[idx].restarts));
+                            out.push_str(")\n");
+                        } else {
+                            graph.remove_node(id);
+                            out.push_str("OK killed ");
+                            out.push_str(target);
+                            out.push_str(" (respawn failed)\n");
+                        }
+                    } else {
+                        graph.remove_node(id);
+                        out.push_str("OK killed ");
+                        out.push_str(target);
+                        out.push_str("\n");
+                    }
+                } else {
+                    out.push_str("ERR destroy_node failed\n");
+                }
+            } else {
+                out.push_str("usage: kill <node>\n");
+            }
+        }
         "poweroff" | "reboot" => {
             ctrl.shutdown(client);
             out.push_str("OK shutting down...\n");
@@ -1529,11 +1809,11 @@ fn run_m6_yomi_selftest(
     let mut sh_out = client.open_writer(12).expect("open sh_out slot 12");
     let sh_wait = WaitMask::bit(11).unwrap();
 
-    // Service the 5 Shisho commands sent by `yomi` (`nodes`, `wire`, `tap`, `free`, `lspci`).
+    // Service the 10 Shisho commands sent by `yomi` (`nodes`, `wire`, `tap`, `free`, `lspci`, `top`, `qos`, `date`, `dmesg`, `rand`).
     let mut handled = 0usize;
     let mut cmd_buf = [0u8; 256];
     let mut cmd_len = 0usize;
-    for _ in 0..400 {
+    for _ in 0..600 {
         while let Ok(slot) = sh_in.try_pop() {
             let take = (slot.len as usize).min(48).min(cmd_buf.len() - cmd_len);
             cmd_buf[cmd_len..cmd_len + take].copy_from_slice(&slot.payload[..take]);
@@ -1546,7 +1826,7 @@ fn run_m6_yomi_selftest(
                 handled += 1;
             }
         }
-        if handled >= 5 {
+        if handled >= 10 {
             break;
         }
         let _ = client.sync(sh_wait, SyncFlags::WAIT_ANY, 20_000_000);
@@ -1700,7 +1980,14 @@ pub extern "C" fn _start(cp_ptr: *const ControlPage) -> ! {
             .spawn_node(&client, spec.binary.as_str(), spec.caps)
             .expect("Shisho failed to spawn boot node");
         spawned_ids[idx] = id;
-        graph.add_node(id, spec.name.as_str(), spec.subgraph.as_str());
+        graph.add_node_full(
+            id,
+            spec.name.as_str(),
+            spec.binary.as_str(),
+            spec.subgraph.as_str(),
+            spec.caps,
+            spec.restart,
+        );
     }
 
     let find_spawned = |name: &str| -> NodeId {
@@ -1808,9 +2095,7 @@ pub extern "C" fn _start(cp_ptr: *const ControlPage) -> ! {
             }
         }
         let _ = client.sync(wait_mask, SyncFlags::WAIT_ANY, 200_000_000);
-        for &id in &spawned_ids[..profile.node_count] {
-            let _ = ctrl.is_node_alive(&client, id);
-        }
+        graph.poll_watchdog(&client, &mut ctrl);
     }
 }
 

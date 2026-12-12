@@ -516,6 +516,32 @@ fn execute_shisho_cmd(req_seq: u32, cmd: &ShishoControlCmd) -> ShishoControlRepl
             let w1 = crate::arch::current::rng::next_u64();
             ok_reply(req_seq, w0, w1)
         }
+        ControlOp::SetNodeQos => {
+            let Some(qos) = tsundoku_abi::NodeQos::from_u8(cmd.arg_u32 as u8) else {
+                return err_reply(req_seq, AbiError::InvalidArg);
+            };
+            match sched::set_node_qos(NodeId(cmd.arg0), qos) {
+                Ok(()) => ok_reply(req_seq, 0, 0),
+                Err(e) => err_reply(req_seq, e),
+            }
+        }
+        ControlOp::SetNodePaused => {
+            let paused = cmd.arg_u32 != 0;
+            match sched::set_node_paused(NodeId(cmd.arg0), paused) {
+                Ok(()) => ok_reply(req_seq, 0, 0),
+                Err(e) => err_reply(req_seq, e),
+            }
+        }
+        ControlOp::QueryNodeStats => match sched::query_node_stats(NodeId(cmd.arg0)) {
+            Ok((cpu_ticks, syscalls, owned_pages, qos, state_code)) => {
+                let v0 = (cpu_ticks & 0xFFFF_FFFF) | ((syscalls & 0xFFFF_FFFF) << 32);
+                let v1 = (owned_pages & 0xFFFF_FFFF)
+                    | (u64::from(qos) << 32)
+                    | (u64::from(state_code) << 40);
+                ok_reply(req_seq, v0, v1)
+            }
+            Err(e) => err_reply(req_seq, e),
+        },
     }
 }
 
@@ -626,6 +652,7 @@ pub fn handle_sys_sync(wait_mask: u64, raw_flags: u32, timeout_ns: u64) -> i64 {
     };
 
     // Step 1: Process pending Zero-Copy PAGE_TRANSFER batches & flush notifications to peers.
+    sched::record_current_syscall();
     let notify_mask = unsafe { (*cp_ptr).notify_mask.swap(0, Ordering::AcqRel) };
     if notify_mask != 0
         && let Err(err) = flush_notifications(current_node, cp_ptr, notify_mask)

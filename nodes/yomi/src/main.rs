@@ -502,6 +502,11 @@ pub extern "C" fn _start(cp_ptr: *const ControlPage) -> ! {
             let (st_f, out_f) = shell.eval_line_captured(&mut host, "free");
             let (st_d, out_d) = shell.eval_line_captured(&mut host, "df");
             let (st_p, out_p) = shell.eval_line_captured(&mut host, "lspci");
+            let (st_top, out_top) = shell.eval_line_captured(&mut host, "top");
+            let (st_q, out_q) = shell.eval_line_captured(&mut host, "qos bunko-fs interactive");
+            let (st_dt, out_dt) = shell.eval_line_captured(&mut host, "date");
+            let (st_dm, out_dm) = shell.eval_line_captured(&mut host, "dmesg");
+            let (st_rn, out_rn) = shell.eval_line_captured(&mut host, "rand");
             if st_n == 0
                 && out_n.contains("bunko-fs")
                 && st_w == 0
@@ -514,6 +519,16 @@ pub extern "C" fn _start(cp_ptr: *const ControlPage) -> ! {
                 && out_d.contains("bunko-v1")
                 && st_p == 0
                 && out_p.contains("VirtIO-Blk")
+                && st_top == 0
+                && out_top.contains("Activity Monitor")
+                && st_q == 0
+                && out_q.contains("Interactive")
+                && st_dt == 0
+                && out_dt.contains("UTC")
+                && st_dm == 0
+                && (out_dm.contains("[HON]") || out_dm.contains("[MM]") || out_dm.contains("[TEST]"))
+                && st_rn == 0
+                && out_rn.starts_with("0x")
             {
                 sys_debug_log("M6_YOMI_PATCHBAY_OK");
             }

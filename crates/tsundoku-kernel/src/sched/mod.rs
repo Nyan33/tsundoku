@@ -11,7 +11,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use spin::Mutex;
 use tsundoku_abi::{
     AbiError, ControlPage, DEFAULT_DMA_PAGES, DEFAULT_USER_ARENA_PAGES, DmaRegionMeta,
-    FramebufferMeta, NodeId, PAGE_SIZE, PciDeviceMeta, USER_ARENA_BASE_VADDR,
+    FramebufferMeta, NodeId, NodeQos, PAGE_SIZE, PciDeviceMeta, USER_ARENA_BASE_VADDR,
     USER_BOOT_CONFIG_VADDR, USER_CONTROL_PAGE_VADDR, USER_DMA_BASE_VADDR, USER_MMIO_BASE_VADDR,
     USER_RECV_ARENA_BASE_VADDR,
 };
@@ -53,6 +53,7 @@ enum TaskState {
         wait_all: bool,
         deadline_tick: Option<u64>,
     },
+    Paused,
     Dead,
 }
 
@@ -61,6 +62,9 @@ struct Task {
     name: String,
     is_user: bool,
     state: TaskState,
+    qos: NodeQos,
+    cpu_ticks: u64,
+    syscall_count: u64,
     address_space: Option<AddressSpace>,
     #[allow(dead_code)]
     kernel_stack: Option<Box<[u8]>>,
@@ -110,6 +114,9 @@ pub fn init() {
             name: String::from("hon-kernel"),
             is_user: false,
             state: TaskState::Running,
+            qos: NodeQos::Default,
+            cpu_ticks: 0,
+            syscall_count: 0,
             address_space: None,
             kernel_stack: None,
             kernel_stack_top: kstack_top,
@@ -264,6 +271,9 @@ pub fn spawn_user_node_ext(
             name: String::from(name),
             is_user: true,
             state: TaskState::Ready,
+            qos: default_qos_for_name(name),
+            cpu_ticks: 0,
+            syscall_count: 0,
             address_space: Some(space),
             kernel_stack: Some(kstack),
             kernel_stack_top: kstack_top,
@@ -467,6 +477,88 @@ pub fn active_user_node_count() -> u64 {
     })
 }
 
+/// Records a `sys_sync` invocation for the currently executing task's telemetry counter.
+pub fn record_current_syscall() {
+    hal::without_interrupts(|| {
+        let mut sched = SCHED.lock();
+        let idx = sched.current_idx;
+        if let Some(task) = sched.tasks.get_mut(idx) {
+            task.syscall_count = task.syscall_count.saturating_add(1);
+        }
+    });
+}
+
+/// Updates a Ring 3 node's macOS-style QoS scheduling tier (`Realtime`/`Interactive`/`Default`/`Background`).
+pub fn set_node_qos(node_id: NodeId, qos: NodeQos) -> Result<(), AbiError> {
+    hal::without_interrupts(|| {
+        let mut sched = SCHED.lock();
+        let task = sched
+            .tasks
+            .iter_mut()
+            .find(|t| t.node_id == node_id && t.state != TaskState::Dead)
+            .ok_or(AbiError::InvalidArg)?;
+        task.qos = qos;
+        Ok(())
+    })
+}
+
+/// Freezes (`paused = true`, App Nap / SIGSTOP) or resumes (`paused = false`) a Ring 3 node.
+pub fn set_node_paused(node_id: NodeId, paused: bool) -> Result<(), AbiError> {
+    if node_id.0 == 0 {
+        return Err(AbiError::PermissionDenied);
+    }
+    hal::without_interrupts(|| {
+        let mut sched = SCHED.lock();
+        let task = sched
+            .tasks
+            .iter_mut()
+            .find(|t| t.node_id == node_id && t.state != TaskState::Dead)
+            .ok_or(AbiError::InvalidArg)?;
+        if paused {
+            task.state = TaskState::Paused;
+        } else if task.state == TaskState::Paused {
+            task.state = TaskState::Ready;
+        }
+        Ok(())
+    })
+}
+
+/// Returns per-node profiling stats `(cpu_ticks, syscall_count, owned_pages, qos_u8, state_code)`.
+pub fn query_node_stats(node_id: NodeId) -> Result<(u64, u64, u64, u8, u8), AbiError> {
+    let owned_pages = pmm::count_node_owned_frames(node_id) as u64;
+    hal::without_interrupts(|| {
+        let sched = SCHED.lock();
+        let task = sched
+            .tasks
+            .iter()
+            .find(|t| t.node_id == node_id)
+            .ok_or(AbiError::InvalidArg)?;
+        let state_code = match task.state {
+            TaskState::Ready => 0,
+            TaskState::Running => 1,
+            TaskState::Blocked { .. } => 2,
+            TaskState::Paused => 3,
+            TaskState::Dead => 4,
+        };
+        Ok((
+            task.cpu_ticks,
+            task.syscall_count,
+            owned_pages,
+            task.qos as u8,
+            state_code,
+        ))
+    })
+}
+
+fn default_qos_for_name(name: &str) -> NodeQos {
+    match name {
+        "kbd-ps2" | "i8042-input" => NodeQos::Realtime,
+        "fb-console" | "yomi" | "fude" | "byobu" | "sumi" => NodeQos::Interactive,
+        "kagami" => NodeQos::Background,
+        _ => NodeQos::Default,
+    }
+}
+
 /// Marks a blocked node as `Ready` so it will be scheduled.
 pub fn wake_node(node_id: NodeId) {
     hal::without_interrupts(|| {
@@ -523,11 +615,15 @@ pub fn on_timer_tick(now_ticks: u64) {
             }
         }
 
+        let cur = sched.current_idx;
+        if let Some(cur_task) = sched.tasks.get_mut(cur) {
+            cur_task.cpu_ticks = cur_task.cpu_ticks.saturating_add(1);
+        }
         if sched.slice_remaining > 1 {
             sched.slice_remaining -= 1;
-            woke_any && !sched.tasks[sched.current_idx].is_user
+            woke_any && !sched.tasks[cur].is_user
         } else {
-            sched.slice_remaining = QUANTUM_TICKS;
+            sched.slice_remaining = sched.tasks[cur].qos.quantum_ticks();
             true
         }
     };
@@ -555,7 +651,7 @@ pub fn kill_current_user_task() -> ! {
         }
         let next = pick_next_task(&sched, cur).unwrap_or(0);
         sched.current_idx = next;
-        sched.slice_remaining = QUANTUM_TICKS;
+        sched.slice_remaining = sched.tasks[next].qos.quantum_ticks();
         sched.tasks[next].state = TaskState::Running;
         sched.tasks[next].active_cpus_mask = 1;
         let next_task = &sched.tasks[next];
@@ -623,7 +719,7 @@ fn schedule_locked_irqs_off() {
         sched.tasks[next].state = TaskState::Running;
         sched.tasks[next].active_cpus_mask = 1;
         sched.current_idx = next;
-        sched.slice_remaining = QUANTUM_TICKS;
+        sched.slice_remaining = sched.tasks[next].qos.quantum_ticks();
 
         let old_rsp_ptr = &raw mut sched.tasks[cur].saved_rsp;
         let old_fx_ptr = sched.tasks[cur].fxsave.0.as_mut_ptr();
@@ -660,12 +756,26 @@ fn schedule_locked_irqs_off() {
 
 fn pick_next_task(sched: &Scheduler, current: usize) -> Option<usize> {
     let n = sched.tasks.len();
-    // Round-robin across all runnable tasks (including task 0 so kernel orchestrator/idle runs fairly).
+    // QoS-aware round-robin: prefer highest runnable priority tier (0=Realtime .. 3=Background),
+    // rotating fairly starting after `current` within each tier.
+    let mut best_idx: Option<usize> = None;
+    let mut best_qos = u8::MAX;
     for offset in 1..=n {
         let idx = (current + offset) % n;
-        if sched.tasks[idx].state == TaskState::Ready {
-            return Some(idx);
+        let t = &sched.tasks[idx];
+        if t.state == TaskState::Ready {
+            let q = t.qos as u8;
+            if q < best_qos {
+                best_qos = q;
+                best_idx = Some(idx);
+                if q == 0 {
+                    break;
+                }
+            }
         }
+    }
+    if best_idx.is_some() {
+        return best_idx;
     }
     if sched.tasks[current].state == TaskState::Running {
         Some(current)

@@ -10,7 +10,7 @@ pub use tsundoku_abi::{
     AbiError, BannerFrameMeta, BlkIoOp, BlkIoPageMeta, BlkIoReply, BlkIoRequest, ConsoleTextChunk,
     ControlOp, ControlPage, DmaRegionMeta, FrameCapId, FramebufferMeta, FsDeltaEvent, FsDeltaKind,
     FsRpcOp, FsRpcPageMeta, FsRpcReply, FsRpcRequest, IrqEventPayload, KeyEventPayload,
-    KeyModifiers, MAX_BOUND_PORTS, MsgFlags, MsgSlot, NodeId, PAGE_SIZE, PagePerms,
+    KeyModifiers, MAX_BOUND_PORTS, MsgFlags, MsgSlot, NodeId, NodeQos, PAGE_SIZE, PagePerms,
     PageTransferDesc, PciDeviceMeta, PortDirection, PortId, PortState, RING_SLOTS_OFFSET,
     RingHeader, SYS_DEBUG_LOG_NR, SYS_SYNC_NR, SchemaId, ShishoControlCmd, ShishoControlReply,
     SpawnCapFlags, SyncFlags, WaitMask, schema,

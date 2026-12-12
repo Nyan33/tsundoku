@@ -395,6 +395,27 @@ pub fn commit_frame_owner(
     })
 }
 
+/// Counts physical 4 KiB frames currently owned (`FRAME_USER_OWNED` or `FRAME_DMA_PINNED`) by `owner`.
+pub fn count_node_owned_frames(owner: NodeId) -> usize {
+    if owner.0 == 0 {
+        return 0;
+    }
+    hal::without_interrupts(|| {
+        let guard = PMM.lock();
+        let Some(state) = guard.as_ref() else {
+            return 0;
+        };
+        state
+            .frames
+            .iter()
+            .filter(|m| {
+                m.owner_node == owner.0
+                    && (m.flags == FRAME_USER_OWNED || m.flags == FRAME_DMA_PINNED)
+            })
+            .count()
+    })
+}
+
 /// Reclaims all unpinned `FRAME_USER_OWNED` frames owned by a terminated/dead node.
 pub fn reclaim_node_frames(dead_owner: NodeId) -> usize {
     if dead_owner.0 == 0 {
