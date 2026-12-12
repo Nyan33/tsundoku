@@ -415,6 +415,20 @@ extern "C" fn _start() -> ! {
         apic_info.tsc_mhz
     );
 
+    let rtc_dt = arch::current::rtc::init();
+    let has_rdrand = arch::current::rng::init();
+    klog!(
+        "RTC",
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02} UTC, RNG(RDRAND)={}",
+        rtc_dt.year,
+        rtc_dt.month,
+        rtc_dt.day,
+        rtc_dt.hour,
+        rtc_dt.minute,
+        rtc_dt.second,
+        has_rdrand
+    );
+
     let active_modules = &modules[..module_count];
     let graph = setup_shisho_supervisor(active_modules)
         .or_else(|| setup_m2_graph(active_modules, primary_fb));

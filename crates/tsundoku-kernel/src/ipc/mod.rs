@@ -498,8 +498,24 @@ fn execute_shisho_cmd(req_seq: u32, cmd: &ShishoControlCmd) -> ShishoControlRepl
                     });
                 ok_reply(req_seq, w | (h << 32), bpp | (kframes << 32))
             }
+            4 => {
+                let (unix_secs, sub_ms) = crate::arch::current::rtc::now_unix();
+                ok_reply(req_seq, unix_secs, sub_ms)
+            }
             _ => err_reply(req_seq, AbiError::InvalidArg),
         },
+        ControlOp::ReadKernelLog => {
+            let mut chunk = [0u8; 8];
+            let (n, total) =
+                crate::arch::current::serial::read_dmesg(cmd.arg_u32 as usize, &mut chunk);
+            let packed = u64::from_le_bytes(chunk);
+            ok_reply(req_seq, packed, (n as u64) | ((total as u64) << 32))
+        }
+        ControlOp::GetEntropy => {
+            let w0 = crate::arch::current::rng::next_u64();
+            let w1 = crate::arch::current::rng::next_u64();
+            ok_reply(req_seq, w0, w1)
+        }
     }
 }
 

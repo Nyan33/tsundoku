@@ -358,8 +358,19 @@ impl YomiHost for RingYomiHost {
             .map(|b| String::from_utf8_lossy(&b).into_owned())
             .unwrap_or_default();
 
-        // Standard 1280x800 LFB console dimensions: 156 cols x 48 rows (safe default 120x40).
-        let mut editor = FudeEditor::new(path, &initial, 120, 40);
+        // Query real framebuffer console dimensions (`cols rows`) from Shisho so Fude fills 100% of screen.
+        let (cols, rows) = self
+            .shisho_command("termsize")
+            .ok()
+            .and_then(|s| {
+                let mut it = s.split_whitespace();
+                let c = it.next()?.parse::<usize>().ok()?;
+                let r = it.next()?.parse::<usize>().ok()?;
+                Some((c.max(40), r.max(12)))
+            })
+            .unwrap_or((156, 48));
+
+        let mut editor = FudeEditor::new(path, &initial, cols, rows);
         let first_frame = editor.render();
         self.write_stdout(&first_frame);
 

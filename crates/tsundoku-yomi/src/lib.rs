@@ -17,11 +17,11 @@ use alloc::vec::Vec;
 
 /// Built-in commands used for `help` and `Tab` completion.
 pub const BUILTIN_COMMANDS: &[&str] = &[
-    "alias", "cat", "cd", "clear", "cp", "df", "echo", "env", "export", "false", "fetch", "free",
-    "fude", "graph", "grep", "head", "help", "history", "ls", "lsblk", "lspci", "mkdir", "mv",
-    "nano", "neofetch", "nodes", "poweroff", "profile", "ps", "pwd", "reboot", "rm", "run",
-    "source", "stat", "swap", "sync", "sysinfo", "tap", "test", "touch", "true", "uname", "unset",
-    "unwire", "uptime", "wc", "wire",
+    "alias", "cat", "cd", "clear", "cp", "date", "df", "dmesg", "echo", "env", "export", "false",
+    "fetch", "free", "fude", "graph", "grep", "head", "help", "history", "ls", "lsblk", "lspci",
+    "mkdir", "mv", "nano", "neofetch", "nodes", "poweroff", "profile", "ps", "pwd", "rand",
+    "reboot", "rm", "run", "source", "stat", "swap", "sync", "sysinfo", "tap", "test", "touch",
+    "true", "uname", "unset", "unwire", "uptime", "wc", "wire",
 ];
 
 /// Host environment abstraction implemented by Ring 3 `nodes/yomi` (over `BunkoFS` + `Shisho`
@@ -797,7 +797,7 @@ impl YomiShell {
                 String::from(
                     "\x1b[1;36mYomi\x1b[0m (Tsundoku OS Graph Shell M6)\n\
                      Files (BunkoFS): ls [-l], cd, pwd, cat, fude/nano <file>, echo, touch, mkdir, cp, mv, rm, stat, grep, wc, head, sync\n\
-                     System & HW:     sysinfo (neofetch), free, df, lsblk, lspci, uname, uptime, poweroff\n\
+                     System & HW:     sysinfo (neofetch), free, df, lsblk, lspci, date, dmesg, rand, uname, uptime, poweroff\n\
                      Shell:           env, export, unset, alias, history, source/run <file.yomi>, clear, test\n\
                      Patchbay:        nodes, graph, wire <src:slot> -> <dst:slot>, tap <src> <dst>, swap <node> [bin]\n\
                      Syntax:          FOO=bar, $FOO, $(cmd), '...', \"...\", |, >, >>, <, if/for/while\n",
@@ -1144,7 +1144,7 @@ impl YomiShell {
             },
             "nodes" | "graph" | "ps" | "wire" | "unwire" | "tap" | "swap" | "profile"
             | "poweroff" | "reboot" | "free" | "lspci" | "uname" | "uptime" | "sysinfo"
-            | "neofetch" | "fetch" => {
+            | "neofetch" | "fetch" | "date" | "dmesg" | "rand" => {
                 let full_cmd = argv.join(" ");
                 match host.shisho_command(&full_cmd) {
                     Ok(resp) => (0, resp),

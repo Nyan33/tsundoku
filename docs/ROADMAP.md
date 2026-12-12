@@ -63,22 +63,19 @@ flowchart TD
     M5["M5: PCI, blk-virtio и базовая 64-битная ФС BunkoFS (Выполнено)"]
     M6["M6: Графовый bash-подобный шелл Yomi (Выполнено)"]
     M7["M7: Редактор конфигов Fude (в стиле nano) (Выполнено)"]
-    M8["M8: Первый GUI — композитор Byobu, листы Kami, терминал Sumi и Patchbay"]
-    M9["M9: Сетевой стек (nic-virtio + smoltcp)"]
+    M75["M7.5: Современное ядро, macOS QoS/Activity Monitor, RTC, dmesg, RNG и SMP"]
+    M78["M7.8: Человекоцентричная BunkoFS v2 (home/trash/apps, LRU-кэш, tree/find/du)"]
+    M8["M8: Сетевой стек и Интернет ДО GUI (nic-virtio + smoltcp + ping/dns/curl)"]
+    M9["M9: Первый GUI — композитор Byobu, листы Kami, терминал Sumi и Patchbay"]
     M10["M10: FOREIGN_ABI и LinuxPersonality (ELF, CoW fork, futex)"]
     M11["M11: VirtIO-GPU Venus (Vulkan), Wayland-мост и Wine"]
 
     M0 --> M1 --> M2 --> M3 --> M4
-    M4 --> M5 --> M6 --> M7
-    M3 --> M8
-    M4 --> M8
-    M6 --> M8
-    M7 --> M8
-    M4 --> M9
-    M5 --> M9
+    M4 --> M5 --> M6 --> M7 --> M75 --> M78 --> M8 --> M9
     M3 --> M10
-    M5 --> M10
-    M8 --> M11
+    M78 --> M10
+    M8 --> M10
+    M9 --> M11
     M10 --> M11
 ```
 
@@ -263,7 +260,44 @@ flowchart TD
 
 ---
 
-### Этап M8 — Первый GUI: Композитор `Byobu`, листы `Kami`, терминал `Sumi` и скеоморфная система (M8a → M8b)
+### Этап M7.5 — Современное ядро, контроль процессов (macOS QoS / Activity Monitor) и оптимизация
+
+- **Цель**: превратить ядро `Hon` и супервизор `Shisho` в максимально оптимизированный, наблюдаемый и отказоустойчивый фундамент уровня современной ОС до запуска GUI.
+- **Крейты и модули**:
+  - **Полноэкранный UX и скорость**: авто-подстройка размеров `Fude` под реальный LFB (`QuerySysInfo`), пропуск пустых клеток в `tsundoku-tui`, `-display gtk,zoom-to-fit=on` в QEMU и оптимизированный release-профиль.
+  - **Аппаратные часы (`CMOS RTC`)**: `crates/tsundoku-kernel/src/arch/x86_64/rtc.rs` — реальное UTC-время, команда `date` в `Yomi`, настоящие метки `ctime`/`mtime` в `BunkoFS`.
+  - **Журнал ядра (`dmesg`) и ГСЧ (`RDRAND`/TSC)**: кольцевой буфер логов в `Hon` + `ControlOp::ReadKernelLog` (`dmesg` в `Yomi`) и аппаратная энтропия `ControlOp::GetEntropy` для сети и криптографии.
+  - **Контроль процессов как в macOS (`Activity Monitor` + `launchd` + QoS / App Nap)**:
+    - 4 класса QoS планировщика (`Realtime`, `Interactive`, `Default`, `Background/AppNap`) с адаптивными квантами;
+    - per-node профилирование в `Hon` (CPU ticks / CPU%, owned RAM pages, Zero-Copy transfers, syscalls, состояние `Active`/`Paused`/`AppNap`);
+    - команды `top` / `monitor` (живой экран ресурсов), `qos <node> <class>`, `pause <node>` / `resume <node>`, `kill <node>` с автоматическим перезапуском (`Shisho` Watchdog для `restart = "always"`).
+  - **Многоядерность SMP (`Limine MpRequest`, `-smp 2/4`)**: запуск AP-ядер, per-CPU GDT/TSS/LAPIC/`GS`, параллельный планировщик и IPI TLB shootdown по `active_cpus_mask`.
+
+---
+
+### Этап M7.8 — Человекоцентричная `BunkoFS v2` (Home, Корзина `/trash`, LRU-кэш)
+
+- **Цель**: сделать файловую систему по-настоящему удобной для повседневного пользователя и быстрой за счёт кэширования.
+- **Крейты и модули**:
+  - **Чистая иерархия директорий** вместо Unix-зоопарка: `/home/user/{Documents,Scripts,Notes}`, `/home/user/.trash` (безопасная Корзина / `null`), `/system/configs`, `/apps`, `/tmp`.
+  - **Безопасная корзина**: `rm <file>` перемещает файл в корзину (с сохранением метаданных пути), `trash` показывает содержимое, `restore <file>` возвращает назад, `trash empty` очищает, `rm -f` удаляет сразу.
+  - **LRU Block Cache** внутри Ring 3 `nodes/bunko-fs` (64+ горячих 4 КБ блоков в памяти → мгновенные `ls`, `cat`, `tree`, `find` без повторного VirtIO-Blk DMA).
+  - **Удобные утилиты пользователя**: `tree`, `find <pattern>`, `du`, `rm -r`, `cp -r`.
+
+---
+
+### Этап M8 — Интернет и сетевой стек ДО GUI (`nic-virtio` + `smoltcp`)
+
+- **Цель**: дать Tsundoku OS настоящий выход в сеть и интернет прямо на уровне системных сервисов до постройки GUI.
+- **Крейты и модули**:
+  - `nodes/nic-virtio`: Ring 3 драйвер `VirtIO-Net PCI` поверх `IoPortCap(BAR0)` + `DmaCap`, передача Ethernet-фреймов через Zero-Copy `PAGE_TRANSFER` (`schema::NET_PACKET_V1`).
+  - `nodes/net-stack`: Ring 3 TCP/IP-стек на `#![no_std]` **`smoltcp`** (Ethernet, ARP, DHCP, IPv4, ICMP, DNS, TCP/UDP, схема `schema::NET_RPC_V1`).
+  - Команды в `Yomi`: `ip`/`ifconfig`, `ping <host>`, `dns <domain>`, `curl <http://...>` (реальный HTTP GET из QEMU user-net).
+  - Интеграция с Patchbay: новые узлы по умолчанию изолированы от сети; инспектор `Kagami` может врезаться в `NET_PACKET_V1` как встроенный Wireshark.
+
+---
+
+### Этап M9 — Первый GUI: Композитор `Byobu`, листы `Kami`, терминал `Sumi` и скеоморфная система (M9a → M9b)
 
 - **Цель**: вывести Tsundoku OS на первый полноценный 64-битный графический рабочий стол, где окна обмениваются пиксельными поверхностями через Zero-Copy страницы (`Kami`), терминал `Sumi` хостит `Yomi` и `Fude`, а интерфейс выполнен в тактильном скеоморфном стиле (дух Mac OS X 10.5 Leopard в самобытной японской эстетике Tsundoku).
 
@@ -316,14 +350,9 @@ flowchart TD
 
 ---
 
-## 5. Горизонт после первого GUI (M9 → M11)
+## 5. Горизонт после первого GUI (M10 → M11)
 
-После достижения первого полноценного GUI на этапе M8 дальнейшее развитие ОС идёт тремя крупными этапами:
-
-- **Этап M9 — Сетевой стек**:
-  - Драйвер `nodes/nic-virtio` (`VirtIO-Net` поверх `DmaCap` + `IrqCap`) → `NET_PACKET_V1` Zero-Copy передача пакетов;
-  - Userspace TCP/IP-узел `nodes/net-stack` (на базе `smoltcp` в `#![no_std]`);
-  - Интеграция с Patchbay: по умолчанию новые узлы **не имеют провода** к `net-stack`, пользователь подключает сеть только нужным окнам/сервисам и может вешать на неё `Kagami` (встроенный wireshark-подобный инспектор).
+После достижения первого полноценного GUI (M9) дальнейшее развитие ОС идёт двумя крупными этапами:
 
 - **Этап M10 — `FOREIGN_ABI` и слой совместимости Linux (`LinuxPersonality`)**:
   - В Ring 0 добавляется перехват инструкции `syscall` для потоков с флагом `FOREIGN_ABI` (модель Fuchsia Starnix) без интерпретации Linux-вызовов внутри ядра;

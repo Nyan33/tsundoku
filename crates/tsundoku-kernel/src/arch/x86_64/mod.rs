@@ -6,6 +6,8 @@ pub mod gdt;
 pub mod idt;
 pub mod ioport;
 pub mod pci;
+pub mod rng;
+pub mod rtc;
 pub mod serial;
 pub mod syscall;
 

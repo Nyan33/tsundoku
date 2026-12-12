@@ -8,17 +8,51 @@ use x86_64::instructions::port::Port;
 
 const COM1_PORT: u16 = 0x3F8;
 const LSR_TX_EMPTY: u8 = 0x20;
+const DMESG_CAP: usize = 8192;
 
 static INITIALIZED: AtomicBool = AtomicBool::new(false);
 static SERIAL1: Mutex<SerialPort> = Mutex::new(SerialPort::new(COM1_PORT));
 
 pub struct SerialPort {
     base: u16,
+    dmesg: [u8; DMESG_CAP],
+    dmesg_head: usize,
+    dmesg_len: usize,
 }
 
 impl SerialPort {
     const fn new(base: u16) -> Self {
-        Self { base }
+        Self {
+            base,
+            dmesg: [0u8; DMESG_CAP],
+            dmesg_head: 0,
+            dmesg_len: 0,
+        }
+    }
+
+    fn record_dmesg(&mut self, byte: u8) {
+        self.dmesg[self.dmesg_head] = byte;
+        self.dmesg_head = (self.dmesg_head + 1) % DMESG_CAP;
+        if self.dmesg_len < DMESG_CAP {
+            self.dmesg_len += 1;
+        }
+    }
+
+    fn read_dmesg_chunk(&self, offset: usize, dst: &mut [u8]) -> usize {
+        if offset >= self.dmesg_len || dst.is_empty() {
+            return 0;
+        }
+        let start = if self.dmesg_len == DMESG_CAP {
+            self.dmesg_head
+        } else {
+            0
+        };
+        let avail = self.dmesg_len - offset;
+        let count = avail.min(dst.len());
+        for (i, out_b) in dst.iter_mut().take(count).enumerate() {
+            *out_b = self.dmesg[(start + offset + i) % DMESG_CAP];
+        }
+        count
     }
 
     fn init(&mut self) {
@@ -41,6 +75,7 @@ impl SerialPort {
     }
 
     fn write_byte(&mut self, byte: u8) {
+        self.record_dmesg(byte);
         if byte == b'\n' {
             self.write_raw_byte(b'\r');
         }
@@ -65,6 +100,16 @@ impl Write for SerialPort {
         }
         Ok(())
     }
+}
+
+/// Reads a chunk from the in-kernel 8 KiB `dmesg` ring buffer starting at `offset`.
+/// Returns `(bytes_copied, total_buffered_len)`.
+pub fn read_dmesg(offset: usize, dst: &mut [u8]) -> (usize, usize) {
+    super::without_interrupts(|| {
+        let guard = SERIAL1.lock();
+        let n = guard.read_dmesg_chunk(offset, dst);
+        (n, guard.dmesg_len)
+    })
 }
 
 /// Initializes COM1 at 115200 8N1.

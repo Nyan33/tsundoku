@@ -243,6 +243,7 @@ fn run_qemu_with_cpu(
             timed_out,
         })
     } else {
+        cmd.arg("-display").arg("gtk,zoom-to-fit=on");
         let status = cmd
             .status()
             .map_err(|e| format!("failed to run {}: {e}", qemu_bin.display()))?;

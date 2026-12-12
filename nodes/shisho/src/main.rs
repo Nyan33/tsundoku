@@ -172,6 +172,20 @@ impl ControlClient {
         self.call_pair(client, ShishoControlCmd::query_sysinfo(kind))
             .unwrap_or((0, 0))
     }
+
+    fn read_kernel_log(&mut self, client: &ControlPageClient, offset: u32) -> ([u8; 8], usize, usize) {
+        let (packed, meta) = self
+            .call_pair(client, ShishoControlCmd::read_kernel_log(offset))
+            .unwrap_or((0, 0));
+        let n = (meta & 0xFFFF_FFFF) as usize;
+        let total = (meta >> 32) as usize;
+        (packed.to_le_bytes(), n.min(8), total)
+    }
+
+    fn get_entropy(&mut self, client: &ControlPageClient) -> (u64, u64) {
+        self.call_pair(client, ShishoControlCmd::get_entropy())
+            .unwrap_or((0, 0))
+    }
 }
 
 /// 5-phase live Hot-Swap self-test:
@@ -988,6 +1002,49 @@ fn send_shell_reply(client: &ControlPageClient, out: &mut RingWriter, data: &[u8
     }
 }
 
+fn unix_to_utc(secs: u64) -> (u32, u8, u8, u8, u8, u8) {
+    let mut days = secs / 86_400;
+    let rem = secs % 86_400;
+    let hh = (rem / 3600) as u8;
+    let mm = ((rem % 3600) / 60) as u8;
+    let ss = (rem % 60) as u8;
+
+    let mut y = 1970u32;
+    loop {
+        let leap = (y.is_multiple_of(4) && !y.is_multiple_of(100)) || y.is_multiple_of(400);
+        let yd = if leap { 366 } else { 365 };
+        if days < yd {
+            break;
+        }
+        days -= yd;
+        y += 1;
+    }
+    let leap = (y.is_multiple_of(4) && !y.is_multiple_of(100)) || y.is_multiple_of(400);
+    let mdays = [
+        31u64,
+        if leap { 29 } else { 28 },
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
+    let mut m = 1u8;
+    for &md in &mdays {
+        if days < md {
+            break;
+        }
+        days -= md;
+        m += 1;
+    }
+    (y, m, (days + 1) as u8, hh, mm, ss)
+}
+
 fn handle_shell_command(
     client: &ControlPageClient,
     ctrl: &mut ControlClient,
@@ -1166,6 +1223,72 @@ fn handle_shell_command(
         "poweroff" | "reboot" => {
             ctrl.shutdown(client);
             out.push_str("OK shutting down...\n");
+        }
+        "termsize" => {
+            let (wh, _) = ctrl.query_sysinfo(client, 3);
+            let w = wh & 0xFFFF_FFFF;
+            let h = wh >> 32;
+            let cols = w.saturating_sub(32) / 8;
+            let rows = h.saturating_sub(32) / 16;
+            out.push_u64(cols.max(80));
+            out.push_str(" ");
+            out.push_u64(rows.max(24));
+            out.push_str("\n");
+        }
+        "date" => {
+            let (unix, _) = ctrl.query_sysinfo(client, 4);
+            let (y, m, d, hh, mm, ss) = unix_to_utc(unix);
+            out.push_u64(u64::from(y));
+            out.push_str("-");
+            if m < 10 { out.push_str("0"); }
+            out.push_u64(u64::from(m));
+            out.push_str("-");
+            if d < 10 { out.push_str("0"); }
+            out.push_u64(u64::from(d));
+            out.push_str(" ");
+            if hh < 10 { out.push_str("0"); }
+            out.push_u64(u64::from(hh));
+            out.push_str(":");
+            if mm < 10 { out.push_str("0"); }
+            out.push_u64(u64::from(mm));
+            out.push_str(":");
+            if ss < 10 { out.push_str("0"); }
+            out.push_u64(u64::from(ss));
+            out.push_str(" UTC (epoch ");
+            out.push_u64(unix);
+            out.push_str(")\n");
+        }
+        "rand" => {
+            let (w0, w1) = ctrl.get_entropy(client);
+            out.push_str("0x");
+            out.push_hex(w0, 16);
+            out.push_hex(w1, 16);
+            out.push_str("\n");
+        }
+        "dmesg" => {
+            let (_, _, total) = ctrl.read_kernel_log(client, 0);
+            let start = total.saturating_sub(1800);
+            let mut off = start;
+            while off < total && out.len + 8 < out.buf.len() {
+                let (bytes, n, _) = ctrl.read_kernel_log(client, off as u32);
+                if n == 0 {
+                    break;
+                }
+                if let Ok(s) = core::str::from_utf8(&bytes[..n]) {
+                    out.push_str(s);
+                } else {
+                    for &b in &bytes[..n] {
+                        let ch = [if b.is_ascii() { b } else { b'?' }];
+                        if let Ok(s) = core::str::from_utf8(&ch) {
+                            out.push_str(s);
+                        }
+                    }
+                }
+                off += n;
+            }
+            if !out.as_bytes().ends_with(b"\n") {
+                out.push_str("\n");
+            }
         }
         "uname" => {
             let (wh, bpp_k) = ctrl.query_sysinfo(client, 3);

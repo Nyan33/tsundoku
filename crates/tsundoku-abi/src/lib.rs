@@ -842,6 +842,8 @@ pub enum ControlOp {
     QueryNodeStatus = 7,
     Shutdown = 8,
     QuerySysInfo = 9,
+    ReadKernelLog = 10,
+    GetEntropy = 11,
 }
 
 impl ControlOp {
@@ -856,6 +858,8 @@ impl ControlOp {
             7 => Some(Self::QueryNodeStatus),
             8 => Some(Self::Shutdown),
             9 => Some(Self::QuerySysInfo),
+            10 => Some(Self::ReadKernelLog),
+            11 => Some(Self::GetEntropy),
             _ => None,
         }
     }
@@ -1695,6 +1699,28 @@ impl ShishoControlCmd {
             op: ControlOp::QuerySysInfo as u16,
             flags: 0,
             arg_u32: kind,
+            arg0: 0,
+            arg1: 0,
+            name: [0; 24],
+        }
+    }
+
+    pub const fn read_kernel_log(offset: u32) -> Self {
+        Self {
+            op: ControlOp::ReadKernelLog as u16,
+            flags: 0,
+            arg_u32: offset,
+            arg0: 0,
+            arg1: 0,
+            name: [0; 24],
+        }
+    }
+
+    pub const fn get_entropy() -> Self {
+        Self {
+            op: ControlOp::GetEntropy as u16,
+            flags: 0,
+            arg_u32: 0,
             arg0: 0,
             arg1: 0,
             name: [0; 24],

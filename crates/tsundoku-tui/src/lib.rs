@@ -171,7 +171,10 @@ impl ScreenBuffer {
             let mut c = 0usize;
             while c < self.cols {
                 let idx = r * self.cols + c;
-                if !self.force_full && self.back[idx] == self.front[idx] {
+                if self.force_full {
+                    self.front[idx] = Cell::BLANK;
+                }
+                if self.back[idx] == self.front[idx] {
                     c += 1;
                     continue;
                 }
@@ -179,7 +182,10 @@ impl ScreenBuffer {
                 out.push_str(&format!("\x1b[{};{}H", r + 1, c + 1));
                 while c < self.cols {
                     let i = r * self.cols + c;
-                    if !self.force_full && self.back[i] == self.front[i] {
+                    if self.force_full {
+                        self.front[i] = Cell::BLANK;
+                    }
+                    if self.back[i] == self.front[i] {
                         break;
                     }
                     let cell = self.back[i];
