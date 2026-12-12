@@ -97,21 +97,26 @@ See [docs/ROADMAP.md](docs/ROADMAP.md) for concrete technical checklists and QEM
 
 ---
 
-## Quick Start (Current Stage: M8 — Ready for M9 GUI)
+## Quick Start (Current Stage: M8.5 — Ready for M9 GUI)
 
 ```powershell
 # Verify installed toolchain (Rust nightly, x86_64-unknown-none, QEMU/OVMF)
 cargo xtask check-env --require-qemu
 
-# Run host unit tests for ABI, Satsu, BunkoFS, TUI, Fude, Yomi, and SPSC/Zero-Copy helpers
+# Run host unit tests for ABI, Satsu, BunkoFS, TUI, Fude, Nmtui, Yomi, and SPSC/Zero-Copy helpers
 cargo test
 
 # Generate a populated 64-bit BunkoFS disk image (`target/bunko.img`)
 cargo xtask mkfs-bunko
 
-# Run headless QEMU M1–M7.8 self-test oracle (Ring 0, Shisho, Hot-Swap, Kagami, BunkoFS, Yomi, Fude, QoS & Trash)
-cargo xtask test
+# Run headless QEMU M1–M8.5 2-core SMP self-test oracle
+cargo xtask test --release
 
-# Boot interactively in QEMU directly into the Yomi graph shell + Fude editor (use --release for max speed!)
+# Boot interactively in QEMU directly into the Yomi graph shell + Fude + nmtui
 cargo xtask run --release
+
+# Build a bootable UEFI + BIOS Limine ISO (`target/tsundoku-os-x86_64.iso`, requires `xorriso`)
+cargo xtask build-iso --release
 ```
+
+Every push to `main` (or `v*` release tag) also triggers the [Build Bootable ISO](.github/workflows/build-iso.yml) GitHub Actions runner, which verifies tests/clippy/QEMU SMP oracle, builds `tsundoku-os-x86_64.iso` + `bunko.img`, smoke-tests booting the ISO directly in QEMU, and uploads downloadable artifacts.

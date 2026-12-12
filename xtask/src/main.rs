@@ -87,6 +87,7 @@ fn main() -> ExitCode {
         "build-kernel" => cmd_build_kernel(&rest),
         "build-nodes" => cmd_build_nodes(&rest),
         "mkfs-bunko" => cmd_mkfs_bunko(&rest),
+        "build-iso" => cmd_build_iso(&rest),
         "run" => cmd_run(&rest),
         "test" => cmd_test(&rest),
         "-h" | "--help" | "help" => {
@@ -109,8 +110,9 @@ fn print_usage() {
          \tcargo xtask build-kernel [--release] [--features ...] Build tsundoku-kernel ELF64 for {TARGET_TRIPLE}\n\
          \tcargo xtask build-nodes [--release]                   Build Ring 3 Patchbay node ELF64 binaries\n\
          \tcargo xtask mkfs-bunko [--output PATH] [--size-mb N]  Generate a populated 64-bit BunkoFS v1 disk image\n\
+         \tcargo xtask build-iso [--release] [--output PATH]     Build bootable UEFI+BIOS Limine ISO via xorriso\n\
          \tcargo xtask run [--release]                           Boot Hon + Ring 3 nodes in QEMU (UEFI/Limine)\n\
-         \tcargo xtask test [--release]                          Run headless QEMU M1–M7 self-test oracle"
+         \tcargo xtask test [--release]                          Run headless QEMU M1–M8.5 SMP self-test oracle"
     );
 }
 
@@ -435,6 +437,205 @@ fn build_user_nodes<'a>(
     Ok(built)
 }
 
+fn find_in_path(bin: &str) -> Option<PathBuf> {
+    let path_var = env::var_os("PATH")?;
+    for dir in env::split_paths(&path_var) {
+        let candidate = dir.join(bin);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        if cfg!(windows) {
+            let exe = dir.join(format!("{bin}.exe"));
+            if exe.is_file() {
+                return Some(exe);
+            }
+        }
+    }
+    None
+}
+
+fn cmd_build_iso(args: &[String]) -> ExitCode {
+    let root = workspace_root();
+    let mut release = false;
+    let mut output = root.join("target").join("tsundoku-os-x86_64.iso");
+    let mut i = 0;
+
+    while i < args.len() {
+        match args[i].as_str() {
+            "--release" => release = true,
+            "--output" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    eprintln!("[FAIL] --output requires a path");
+                    return ExitCode::FAILURE;
+                };
+                output = PathBuf::from(val);
+            }
+            arg if arg.starts_with("--output=") => {
+                output = PathBuf::from(&arg["--output=".len()..]);
+            }
+            other => {
+                eprintln!("[FAIL] unknown build-iso flag: {other}");
+                return ExitCode::FAILURE;
+            }
+        }
+        i += 1;
+    }
+
+    let kernel_path = match build_kernel(&BuildKernelOptions {
+        release,
+        features: None,
+    }) {
+        Ok(p) => p,
+        Err(msg) => {
+            eprintln!("[FAIL] {msg}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let mut modules = match build_user_nodes(CORE_NODES, release) {
+        Ok(n) => n,
+        Err(msg) => {
+            eprintln!("[FAIL] {msg}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let boot_satsu = root.join("configs").join("boot.satsu.toml");
+    if !boot_satsu.exists() {
+        eprintln!("[FAIL] Missing Satsu boot profile: {}", boot_satsu.display());
+        return ExitCode::FAILURE;
+    }
+    modules.push(("boot.satsu.toml", boot_satsu));
+
+    let limine_files = match limine_fetch::ensure_limine_iso_files(&root) {
+        Ok(f) => f,
+        Err(msg) => {
+            eprintln!("[FAIL] {msg}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let iso_root = match esp::stage_iso_root(&root, &kernel_path, &limine_files, &modules) {
+        Ok(p) => p,
+        Err(msg) => {
+            eprintln!("[FAIL] {msg}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let bunko_img = root.join("target").join("bunko.img");
+    if !bunko_img.exists()
+        && let Err(msg) = bunko::build_bunko_image(&root, &bunko_img, 8)
+    {
+        eprintln!("[FAIL] {msg}");
+        return ExitCode::FAILURE;
+    }
+
+    let xorriso = env::var_os("TSUNDOKU_XORRISO")
+        .map(PathBuf::from)
+        .filter(|p| p.is_file())
+        .or_else(|| find_in_path("xorriso"));
+
+    let Some(xorriso_bin) = xorriso else {
+        eprintln!(
+            "[FAIL] 'xorriso' not found in PATH (ISO tree staged at {}).\n\
+             Install xorriso (e.g. `sudo apt install xorriso` on Linux/WSL) or use the GitHub Actions 'Build Bootable ISO' workflow.",
+            iso_root.display()
+        );
+        return ExitCode::FAILURE;
+    };
+
+    if let Some(parent) = output.parent()
+        && !parent.as_os_str().is_empty()
+        && let Err(e) = fs::create_dir_all(parent)
+    {
+        eprintln!("[FAIL] failed to create {}: {e}", parent.display());
+        return ExitCode::FAILURE;
+    }
+
+    if output.exists() {
+        let _ = fs::remove_file(&output);
+    }
+
+    println!("[INFO] Creating hybrid UEFI+BIOS ISO at {}...", output.display());
+    let status = Command::new(&xorriso_bin)
+        .arg("-as")
+        .arg("mkisofs")
+        .arg("-R")
+        .arg("-r")
+        .arg("-J")
+        .arg("-V")
+        .arg("TSUNDOKU_OS")
+        .arg("-b")
+        .arg("boot/limine/limine-bios-cd.bin")
+        .arg("-no-emul-boot")
+        .arg("-boot-load-size")
+        .arg("4")
+        .arg("-boot-info-table")
+        .arg("-hfsplus")
+        .arg("-apm-block-size")
+        .arg("2048")
+        .arg("--efi-boot")
+        .arg("boot/limine/limine-uefi-cd.bin")
+        .arg("-efi-boot-part")
+        .arg("--efi-boot-image")
+        .arg("--protective-msdos-label")
+        .arg(&iso_root)
+        .arg("-o")
+        .arg(&output)
+        .status();
+
+    match status {
+        Ok(s) if s.success() => {}
+        Ok(s) => {
+            eprintln!("[FAIL] xorriso exited with status {s}");
+            return ExitCode::FAILURE;
+        }
+        Err(e) => {
+            eprintln!("[FAIL] failed to launch {}: {e}", xorriso_bin.display());
+            return ExitCode::FAILURE;
+        }
+    }
+
+    let limine_cli = env::var_os("TSUNDOKU_LIMINE_BIN")
+        .map(PathBuf::from)
+        .filter(|p| p.is_file())
+        .or_else(|| find_in_path("limine"));
+
+    if let Some(limine_bin) = limine_cli {
+        match Command::new(&limine_bin)
+            .arg("bios-install")
+            .arg(&output)
+            .status()
+        {
+            Ok(s) if s.success() => {
+                println!("[OK] Installed Limine hybrid BIOS/USB boot sector");
+            }
+            Ok(s) => {
+                eprintln!("[FAIL] limine bios-install failed with status {s}");
+                return ExitCode::FAILURE;
+            }
+            Err(e) => {
+                eprintln!("[FAIL] failed to run {}: {e}", limine_bin.display());
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        println!(
+            "[WARN] 'limine' host CLI not found; ISO is UEFI + BIOS CD bootable (set TSUNDOKU_LIMINE_BIN or install `limine` for hybrid BIOS USB boot)"
+        );
+    }
+
+    let iso_bytes = fs::metadata(&output).map(|m| m.len()).unwrap_or(0);
+    println!(
+        "[OK] Built bootable Tsundoku OS ISO: {} ({} bytes / {:.2} MiB)",
+        output.display(),
+        iso_bytes,
+        iso_bytes as f64 / (1024.0 * 1024.0)
+    );
+    ExitCode::SUCCESS
+}
+
 fn cmd_run(args: &[String]) -> ExitCode {
     let release = args.iter().any(|a| a == "--release");
     let root = workspace_root();
@@ -551,7 +752,7 @@ fn cmd_test(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    println!("[INFO] Running headless QEMU M1–M7 self-test oracle (timeout 30s)...");
+    println!("[INFO] Running headless QEMU M1–M8.5 SMP self-test oracle (timeout 30s)...");
     let outcome = match run_qemu(
         &root,
         &esp_dir,
@@ -631,7 +832,7 @@ fn cmd_test(args: &[String]) -> ExitCode {
     }
     println!("[OK] Host verified M7 Fude saved edit ('FUDE_M7_OK Yomi') inside /home/user/notes.txt");
 
-    println!("[OK] QEMU oracle verified all M1–M7 Ring 0, Zero-Copy, Shisho, BunkoFS, Yomi & Fude tests!");
+    println!("[OK] QEMU oracle verified all M1–M8.5 SMP Ring 0, Zero-Copy, Shisho, BunkoFS, Yomi, Fude & Network tests!");
     ExitCode::SUCCESS
 }
 

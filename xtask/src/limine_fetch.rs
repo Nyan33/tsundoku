@@ -2,50 +2,84 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const LIMINE_EFI_URL: &str =
-    "https://raw.githubusercontent.com/Limine-Bootloader/Limine/v9.x-binary/BOOTX64.EFI";
+const LIMINE_BASE_URL: &str =
+    "https://raw.githubusercontent.com/Limine-Bootloader/Limine/v9.x-binary";
 const MIN_EFI_BYTES: usize = 64 * 1024;
+const MIN_BIOS_BYTES: usize = 16 * 1024;
+
+pub struct LimineIsoFiles {
+    pub efi: PathBuf,
+    pub bios_sys: PathBuf,
+    pub bios_cd: PathBuf,
+    pub uefi_cd: PathBuf,
+}
 
 pub fn ensure_limine_uefi(root: &Path) -> Result<PathBuf, String> {
     let limine_dir = root.join("target").join("limine");
-    let efi_path = limine_dir.join("BOOTX64.EFI");
+    ensure_limine_file(&limine_dir, "BOOTX64.EFI", MIN_EFI_BYTES, true)
+}
 
-    if is_valid_pe_efi(&efi_path) {
-        return Ok(efi_path);
+pub fn ensure_limine_iso_files(root: &Path) -> Result<LimineIsoFiles, String> {
+    let limine_dir = root.join("target").join("limine");
+    let efi = ensure_limine_file(&limine_dir, "BOOTX64.EFI", MIN_EFI_BYTES, true)?;
+    let bios_sys = ensure_limine_file(&limine_dir, "limine-bios.sys", MIN_BIOS_BYTES, false)?;
+    let bios_cd = ensure_limine_file(&limine_dir, "limine-bios-cd.bin", MIN_BIOS_BYTES, false)?;
+    let uefi_cd = ensure_limine_file(&limine_dir, "limine-uefi-cd.bin", MIN_EFI_BYTES, false)?;
+    Ok(LimineIsoFiles {
+        efi,
+        bios_sys,
+        bios_cd,
+        uefi_cd,
+    })
+}
+
+fn ensure_limine_file(
+    limine_dir: &Path,
+    filename: &str,
+    min_bytes: usize,
+    require_pe: bool,
+) -> Result<PathBuf, String> {
+    let dst_path = limine_dir.join(filename);
+    if is_valid_file(&dst_path, min_bytes, require_pe) {
+        return Ok(dst_path);
     }
 
-    fs::create_dir_all(&limine_dir)
+    fs::create_dir_all(limine_dir)
         .map_err(|e| format!("failed to create {}: {e}", limine_dir.display()))?;
 
-    let tmp_path = limine_dir.join("BOOTX64.EFI.part");
+    let tmp_path = limine_dir.join(format!("{filename}.part"));
     if tmp_path.exists() {
         let _ = fs::remove_file(&tmp_path);
     }
 
-    println!("[INFO] Downloading Limine BOOTX64.EFI (v9.x-binary)...");
-    download_file(LIMINE_EFI_URL, &tmp_path)?;
+    let url = format!("{LIMINE_BASE_URL}/{filename}");
+    println!("[INFO] Downloading Limine {filename} (v9.x-binary)...");
+    download_file(&url, &tmp_path)?;
 
-    if !is_valid_pe_efi(&tmp_path) {
+    if !is_valid_file(&tmp_path, min_bytes, require_pe) {
         let _ = fs::remove_file(&tmp_path);
-        return Err("downloaded BOOTX64.EFI failed PE header validation".to_string());
+        return Err(format!("downloaded {filename} failed validation"));
     }
 
-    if efi_path.exists() {
-        fs::remove_file(&efi_path)
-            .map_err(|e| format!("failed to replace {}: {e}", efi_path.display()))?;
+    if dst_path.exists() {
+        fs::remove_file(&dst_path)
+            .map_err(|e| format!("failed to replace {}: {e}", dst_path.display()))?;
     }
-    fs::rename(&tmp_path, &efi_path)
-        .map_err(|e| format!("failed to finalize {}: {e}", efi_path.display()))?;
+    fs::rename(&tmp_path, &dst_path)
+        .map_err(|e| format!("failed to finalize {}: {e}", dst_path.display()))?;
 
-    println!("[OK] Cached Limine UEFI binary at {}", efi_path.display());
-    Ok(efi_path)
+    println!("[OK] Cached Limine binary at {}", dst_path.display());
+    Ok(dst_path)
 }
 
-fn is_valid_pe_efi(path: &Path) -> bool {
+fn is_valid_file(path: &Path, min_bytes: usize, require_pe: bool) -> bool {
     let Ok(bytes) = fs::read(path) else {
         return false;
     };
-    bytes.len() >= MIN_EFI_BYTES && bytes.starts_with(b"MZ")
+    if bytes.len() < min_bytes {
+        return false;
+    }
+    !require_pe || bytes.starts_with(b"MZ")
 }
 
 fn download_file(url: &str, dest: &Path) -> Result<(), String> {
