@@ -1,0 +1,9 @@
+[package]
+name = "tsundoku-yomi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Yomi interactive graph shell engine (bash ergonomics + Patchbay commands, #![no_std])"
+
+[dependencies]

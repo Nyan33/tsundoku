@@ -1,0 +1,12 @@
+[package]
+name = "yomi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Tsundoku OS Ring 3 interactive graph shell node (Yomi)"
+
+[dependencies]
+linked_list_allocator.workspace = true
+tsundoku-node.workspace = true
+tsundoku-yomi.workspace = true

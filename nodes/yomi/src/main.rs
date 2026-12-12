@@ -1,0 +1,518 @@
+#![no_std]
+#![no_main]
+
+//! Ring 3 **Yomi (読み)** interactive graph shell node (`nodes/yomi`).
+//!
+//! Port layout:
+//! - Slot 0 (in):  `schema::KEY_EVENT_V1` from `kbd-ps2` (optional in headless script mode)
+//! - Slot 1 (out): `schema::CONSOLE_TEXT_V1` to `fb-console` (ANSI/VT colors & cursor control)
+//! - Slot 2 (out): `schema::FS_RPC_V1` requests to `bunko-fs`
+//! - Slot 3 (in):  `schema::FS_RPC_V1` replies from `bunko-fs`
+//! - Slot 4 (out): `schema::SHISHO_SHELL_V1` live Patchbay commands to `Shisho`
+//! - Slot 5 (in):  `schema::SHISHO_SHELL_V1` replies from `Shisho`
+
+extern crate alloc;
+
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use core::panic::PanicInfo;
+
+use linked_list_allocator::LockedHeap;
+use tsundoku_node::{
+    AbiError, ConsoleTextChunk, ControlPage, ControlPageClient, FsRpcOp, FsRpcPageMeta, FsRpcReply,
+    FsRpcRequest, KeyEventPayload, KeyModifiers, MsgFlags, MsgSlot, NodeLoop, OwnedPagePool,
+    OwnedPageSpan, PAGE_SIZE, PagePerms, RingReader, RingWriter, SyncFlags, WaitMask, schema,
+    send_pages, sys_debug_log,
+};
+use tsundoku_yomi::{EditAction, LineEditor, YomiHost, YomiShell};
+
+const USER_HEAP_SIZE: usize = 256 * 1024;
+static mut USER_HEAP: [u8; USER_HEAP_SIZE] = [0u8; USER_HEAP_SIZE];
+
+#[global_allocator]
+static ALLOCATOR: LockedHeap = LockedHeap::empty();
+
+struct RingYomiHost {
+    client: ControlPageClient,
+    text_out: Option<RingWriter>,
+    fs_out: RingWriter,
+    fs_in: RingReader,
+    shisho_out: Option<RingWriter>,
+    shisho_in: Option<RingReader>,
+    io_span: Option<OwnedPageSpan>,
+    next_req_id: u32,
+}
+
+impl RingYomiHost {
+    fn alloc_req_id(&mut self) -> u32 {
+        let id = self.next_req_id;
+        self.next_req_id = self.next_req_id.wrapping_add(1).max(1);
+        id
+    }
+
+    fn push_blocking(
+        client: &ControlPageClient,
+        out: &mut RingWriter,
+        out_slot: u8,
+        slot: MsgSlot,
+    ) {
+        loop {
+            match out.try_push(slot) {
+                Ok(()) => {
+                    client.mark_notify(out_slot);
+                    let _ = client.flush_notifications();
+                    return;
+                }
+                Err(AbiError::BufferFull | AbiError::PortPaused) => {
+                    let _ = client.sync(WaitMask::EMPTY, SyncFlags::empty(), 2_000_000);
+                }
+                Err(_) => return,
+            }
+        }
+    }
+
+    fn fs_rpc(&mut self, req: FsRpcRequest) -> Result<FsRpcReply, i32> {
+        let seq = self.fs_out.next_seq();
+        let slot = req.to_msg_slot(seq).map_err(|_| -1)?;
+        Self::push_blocking(&self.client, &mut self.fs_out, 2, slot);
+
+        let wait = WaitMask::bit(3).unwrap();
+        loop {
+            if let Ok(rslot) = self.fs_in.try_pop()
+                && let Some(rep) = FsRpcReply::from_msg_slot(&rslot)
+            {
+                return if rep.status == 0 {
+                    Ok(rep)
+                } else {
+                    Err(rep.status)
+                };
+            }
+            let _ = self.client.sync(wait, SyncFlags::WAIT_ANY, 20_000_000);
+        }
+    }
+
+    fn fs_page_xfer(&mut self, meta: FsRpcPageMeta) -> Result<(FsRpcPageMeta, usize), i32> {
+        let span = self.io_span.take().ok_or(-11)?;
+        send_pages(
+            &self.client,
+            &mut self.fs_out,
+            2,
+            schema::FS_RPC_V1,
+            span,
+            0,
+            PagePerms::READ | PagePerms::WRITE,
+            &meta.to_bytes(),
+        )
+        .map_err(|_| -1)?;
+
+        let wait = WaitMask::bit(3).unwrap();
+        loop {
+            if let Ok(rslot) = self.fs_in.try_pop()
+                && let Some(desc) = rslot.as_page_transfer()
+            {
+                let rmeta = FsRpcPageMeta::from_bytes(&desc.inline_meta);
+                self.io_span = Some(OwnedPageSpan {
+                    vaddr: desc.dst_hint_vaddr,
+                    page_count: desc.page_count,
+                });
+                return if rmeta.status == 0 {
+                    Ok((rmeta, rmeta.byte_len as usize))
+                } else {
+                    Err(i32::from(rmeta.status))
+                };
+            }
+            let _ = self.client.sync(wait, SyncFlags::WAIT_ANY, 20_000_000);
+        }
+    }
+
+    fn mount_subtree(&mut self, path: &str) -> Result<(), i32> {
+        let req_id = self.alloc_req_id();
+        let req = FsRpcRequest::new_path(req_id, FsRpcOp::MountSubtree, 0, 0, 0, path)
+            .map_err(|_| -1)?;
+        self.fs_rpc(req).map(|_| ())
+    }
+}
+
+impl YomiHost for RingYomiHost {
+    fn fs_stat(&mut self, path: &str) -> Result<(u64, u64, bool), i32> {
+        let req_id = self.alloc_req_id();
+        let req =
+            FsRpcRequest::new_path(req_id, FsRpcOp::Stat, 0, 0, 0, path).map_err(|_| -1)?;
+        let rep = self.fs_rpc(req)?;
+        Ok((rep.inode_id, rep.size, (rep.mode_flags & 0xF) == 2))
+    }
+
+    fn fs_read_file(&mut self, path: &str) -> Result<Vec<u8>, i32> {
+        let req_id = self.alloc_req_id();
+        let open_req =
+            FsRpcRequest::new_path(req_id, FsRpcOp::Open, 0, 0, 0, path).map_err(|_| -1)?;
+        let opened = self.fs_rpc(open_req)?;
+        if opened.size == 0 {
+            return Ok(Vec::new());
+        }
+        let max_len = self
+            .io_span
+            .as_ref()
+            .map_or(0, |s| (s.page_count as usize) * PAGE_SIZE);
+        let to_read = (opened.size as usize).min(max_len);
+
+        let meta = FsRpcPageMeta {
+            req_id: self.alloc_req_id(),
+            op: FsRpcOp::Read as u16,
+            status: 0,
+            inode_id: opened.inode_id as u32,
+            byte_len: to_read as u32,
+        };
+        let (_, nread) = self.fs_page_xfer(meta)?;
+        let span = self.io_span.as_ref().ok_or(-11)?;
+        let bytes = unsafe { &span.as_slice()[..nread] };
+        Ok(bytes.to_vec())
+    }
+
+    fn fs_write_file(&mut self, path: &str, data: &[u8], append: bool) -> Result<(), i32> {
+        let flags = if append {
+            FsRpcRequest::FLAG_CREATE
+        } else {
+            FsRpcRequest::FLAG_CREATE | FsRpcRequest::FLAG_TRUNCATE
+        };
+        let req_id = self.alloc_req_id();
+        let open_req =
+            FsRpcRequest::new_path(req_id, FsRpcOp::Open, flags, 0, 0, path).map_err(|_| -1)?;
+        let opened = self.fs_rpc(open_req)?;
+
+        if data.is_empty() {
+            return Ok(());
+        }
+
+        let span = self.io_span.as_mut().ok_or(-11)?;
+        let cap = (span.page_count as usize) * PAGE_SIZE;
+        let take = data.len().min(cap);
+        unsafe {
+            span.as_mut_slice()[..take].copy_from_slice(&data[..take]);
+        }
+
+        let meta = FsRpcPageMeta {
+            req_id: self.alloc_req_id(),
+            op: FsRpcOp::Write as u16,
+            status: if append {
+                FsRpcPageMeta::REQ_FLAG_APPEND
+            } else {
+                0
+            },
+            inode_id: opened.inode_id as u32,
+            byte_len: take as u32,
+        };
+        self.fs_page_xfer(meta)?;
+        Ok(())
+    }
+
+    fn fs_readdir(&mut self, path: &str) -> Result<Vec<(String, bool, u64)>, i32> {
+        let (inode_id, _, is_dir) = self.fs_stat(path)?;
+        if !is_dir {
+            return Err(-106);
+        }
+        let meta = FsRpcPageMeta {
+            req_id: self.alloc_req_id(),
+            op: FsRpcOp::ReadDir as u16,
+            status: 0,
+            inode_id: inode_id as u32,
+            byte_len: PAGE_SIZE as u32,
+        };
+        let (_, nbytes) = self.fs_page_xfer(meta)?;
+        let span = self.io_span.as_ref().ok_or(-11)?;
+        let text = core::str::from_utf8(unsafe { &span.as_slice()[..nbytes] }).unwrap_or("");
+        let mut entries = Vec::new();
+        for line in text.lines() {
+            let mut parts = line.split('\t');
+            let Some(kind) = parts.next() else {
+                continue;
+            };
+            let Some(size_s) = parts.next() else {
+                continue;
+            };
+            let Some(name) = parts.next() else {
+                continue;
+            };
+            let size = size_s.parse::<u64>().unwrap_or(0);
+            entries.push((name.to_string(), kind == "d", size));
+        }
+        Ok(entries)
+    }
+
+    fn fs_mkdir(&mut self, path: &str) -> Result<(), i32> {
+        let req_id = self.alloc_req_id();
+        let req =
+            FsRpcRequest::new_path(req_id, FsRpcOp::Mkdir, 0, 0, 0, path).map_err(|_| -1)?;
+        self.fs_rpc(req).map(|_| ())
+    }
+
+    fn fs_unlink(&mut self, path: &str) -> Result<(), i32> {
+        let req_id = self.alloc_req_id();
+        let req =
+            FsRpcRequest::new_path(req_id, FsRpcOp::Unlink, 0, 0, 0, path).map_err(|_| -1)?;
+        self.fs_rpc(req).map(|_| ())
+    }
+
+    fn fs_rename(&mut self, old_path: &str, new_path: &str) -> Result<(), i32> {
+        let combined = format!("{old_path}:{new_path}");
+        let req_id = self.alloc_req_id();
+        let req = FsRpcRequest::new_path(req_id, FsRpcOp::Rename, 0, 0, 0, &combined)
+            .map_err(|_| -1)?;
+        self.fs_rpc(req).map(|_| ())
+    }
+
+    fn fs_sync(&mut self) -> Result<(), i32> {
+        let req_id = self.alloc_req_id();
+        let req =
+            FsRpcRequest::new_path(req_id, FsRpcOp::Sync, 0, 0, 0, "").map_err(|_| -1)?;
+        self.fs_rpc(req).map(|_| ())
+    }
+
+    fn shisho_command(&mut self, cmd: &str) -> Result<String, i32> {
+        if self.shisho_out.is_none() {
+            self.shisho_out = self.client.open_writer(4);
+        }
+        if self.shisho_in.is_none() {
+            self.shisho_in = self.client.open_reader(5);
+        }
+        let (Some(out), Some(in_r)) = (self.shisho_out.as_mut(), self.shisho_in.as_mut()) else {
+            return Err(-6);
+        };
+
+        let bytes = cmd.as_bytes();
+        let mut off = 0usize;
+        while off < bytes.len() || off == 0 {
+            let end = (off + 48).min(bytes.len());
+            let mut slot = MsgSlot::inline(schema::SHISHO_SHELL_V1, out.next_seq(), &bytes[off..end])
+                .map_err(|_| -1)?;
+            if end == bytes.len() {
+                slot.flags |= MsgFlags::END_OF_STREAM;
+            }
+            Self::push_blocking(&self.client, out, 4, slot);
+            off = end;
+            if bytes.is_empty() {
+                break;
+            }
+        }
+
+        let wait = WaitMask::bit(5).unwrap();
+        let mut response = Vec::new();
+        loop {
+            match in_r.try_pop() {
+                Ok(rslot) => {
+                    let take = (rslot.len as usize).min(48);
+                    response.extend_from_slice(&rslot.payload[..take]);
+                    if rslot.flags.contains(MsgFlags::END_OF_STREAM) {
+                        break;
+                    }
+                }
+                Err(AbiError::WouldBlock) => {
+                    let _ = self.client.sync(wait, SyncFlags::WAIT_ANY, 20_000_000);
+                }
+                Err(_) => return Err(-6),
+            }
+        }
+        Ok(String::from_utf8_lossy(&response).into_owned())
+    }
+
+    fn write_stdout(&mut self, text: &str) {
+        if self.text_out.is_none() {
+            self.text_out = self.client.open_writer(1);
+        }
+        let Some(out) = self.text_out.as_mut() else {
+            return;
+        };
+        let bytes = text.as_bytes();
+        let mut offset = 0usize;
+        while offset < bytes.len() {
+            let end = (offset + tsundoku_node::abi::MAX_CONSOLE_TEXT_BYTES).min(bytes.len());
+            if let Ok(chunk) =
+                ConsoleTextChunk::from_bytes_slice(&bytes[offset..end], ConsoleTextChunk::FLAG_FLUSH)
+            {
+                let seq = out.next_seq();
+                if let Ok(slot) = chunk.to_msg_slot(seq) {
+                    Self::push_blocking(&self.client, out, 1, slot);
+                }
+            }
+            offset = end;
+        }
+    }
+}
+
+fn redraw_line(host: &mut RingYomiHost, shell: &YomiShell, editor: &LineEditor) {
+    let prompt = shell.prompt();
+    let text = editor.text();
+    let tail_back = text.len().saturating_sub(editor.cursor);
+    let mut seq = format!("\r\x1b[2K{prompt}{text}");
+    if tail_back > 0 {
+        seq.push_str(&format!("\x1b[{tail_back}D"));
+    }
+    host.write_stdout(&seq);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn _start(cp_ptr: *const ControlPage) -> ! {
+    // Initialize Ring 3 heap allocator backed by static 256 KiB BSS region.
+    unsafe {
+        let heap_ptr = (&raw mut USER_HEAP) as *mut u8;
+        ALLOCATOR.lock().init(heap_ptr, USER_HEAP_SIZE);
+    }
+
+    let client = unsafe { ControlPageClient::from_raw(cp_ptr) }.expect("valid ControlPage");
+    let fs_out = client.wait_open_writer(2);
+    let fs_in = client.wait_open_reader(3);
+    let text_out = client.open_writer(1);
+    let shisho_out = client.open_writer(4);
+    let shisho_in = client.open_reader(5);
+
+    let mut pool = OwnedPagePool::from_control_page(&client).expect("yomi owned page arena");
+    let io_span = pool.take_span(8).expect("8-page (32 KiB) BunkoFS transfer buffer");
+
+    let mut host = RingYomiHost {
+        client,
+        text_out,
+        fs_out,
+        fs_in,
+        shisho_out,
+        shisho_in,
+        io_span: Some(io_span),
+        next_req_id: 1,
+    };
+
+    host.mount_subtree("/home/user")
+        .expect("Yomi MountSubtree(/home/user)");
+
+    let mut shell = YomiShell::new();
+    shell.load_history(&mut host);
+
+    // Automated M6 QEMU self-test mode: run `test.yomi` + Patchbay `nodes`/`wire`/`tap` commands.
+    if host.client.is_self_test_mode() {
+        let (st, out) = shell.eval_line_captured(&mut host, "run /test.yomi; echo STATUS:$?");
+        if st == 0 && out.contains("hello tsundoku") {
+            sys_debug_log("M6_YOMI_SCRIPT_OK");
+        }
+        // Double-check `cat /demo/hello.txt | grep tsundoku` directly as well!
+        let (st2, out2) =
+            shell.eval_line_captured(&mut host, "cat /demo/hello.txt | grep tsundoku");
+        if st2 == 0 && out2.trim() == "hello tsundoku" {
+            let (st_n, out_n) = shell.eval_line_captured(&mut host, "nodes");
+            let (st_w, out_w) = shell.eval_line_captured(&mut host, "wire yomi:1 -> fb-console:0");
+            let (st_t, out_t) = shell.eval_line_captured(&mut host, "tap kbd-ps2 router-demo");
+            if st_n == 0
+                && out_n.contains("bunko-fs")
+                && st_w == 0
+                && out_w.contains("OK")
+                && st_t == 0
+                && out_t.contains("OK")
+            {
+                sys_debug_log("M6_YOMI_PATCHBAY_OK");
+            }
+        }
+        loop {
+            let _ = host
+                .client
+                .sync(WaitMask::EMPTY, SyncFlags::empty(), 200_000_000);
+        }
+    }
+
+    // Interactive mode: wait for keyboard + console and enter full LineEditor REPL!
+    let mut key_in = host.client.wait_open_reader(0);
+    if host.text_out.is_none() {
+        host.text_out = Some(host.client.wait_open_writer(1));
+    }
+
+    sys_debug_log("yomi interactive shell ready");
+
+    host.write_stdout(
+        "\x1b[2J\x1b[H\
+         \x1b[1;36m============================================================\x1b[0m\n\
+         \x1b[1;33m  Tsundoku OS 64-bit  |  Yomi Graph Shell (M6) + BunkoFS v1 \x1b[0m\n\
+         \x1b[1;36m============================================================\x1b[0m\n\
+         Type \x1b[1;32mhelp\x1b[0m for commands, \x1b[1;32mls -l\x1b[0m for files, \x1b[1;32mnodes\x1b[0m for live graph, \x1b[1;32mTab\x1b[0m to complete.\n\n",
+    );
+
+    let mut editor = LineEditor::new();
+    redraw_line(&mut host, &shell, &editor);
+
+    let key_wait = WaitMask::bit(0).unwrap();
+    let node_loop = NodeLoop::new(64);
+
+    loop {
+        while let Ok(slot) = key_in.try_pop() {
+            let Some(key) = KeyEventPayload::from_msg_slot(&slot) else {
+                continue;
+            };
+            if key.pressed == 0 {
+                continue;
+            }
+
+            let ctrl = key.modifiers.contains(KeyModifiers::CTRL);
+            let ext = key.modifiers.contains(KeyModifiers::EXTENDED);
+
+            let action = if ext {
+                match key.scancode {
+                    0x48 => editor.history_prev(&shell.history),
+                    0x50 => editor.history_next(&shell.history),
+                    0x4B => editor.move_left(),
+                    0x4D => editor.move_right(),
+                    0x47 => editor.move_home(),
+                    0x4F => editor.move_end(),
+                    0x53 => editor.delete(),
+                    _ => EditAction::None,
+                }
+            } else if ctrl {
+                match key.codepoint as u8 {
+                    b'a' | b'A' => editor.move_home(),
+                    b'e' | b'E' => editor.move_end(),
+                    b'k' | b'K' => editor.kill_to_eol(),
+                    b'u' | b'U' => editor.kill_to_sol(),
+                    b'w' | b'W' => editor.kill_prev_word(),
+                    b'l' | b'L' => EditAction::ClearScreen,
+                    b'c' | b'C' => {
+                        host.write_stdout("^C\n");
+                        editor = LineEditor::new();
+                        EditAction::Redraw
+                    }
+                    _ => EditAction::None,
+                }
+            } else {
+                match key.codepoint {
+                    0x08 => editor.backspace(),
+                    0x09 => {
+                        let cands = shell.completion_candidates(&mut host, editor.text());
+                        editor.tab_complete(&cands)
+                    }
+                    0x0A => editor.submit(),
+                    0x20..=0x7E => editor.insert_char(key.codepoint as u8),
+                    _ => EditAction::None,
+                }
+            };
+
+            match action {
+                EditAction::Redraw => redraw_line(&mut host, &shell, &editor),
+                EditAction::ClearScreen => {
+                    host.write_stdout("\x1b[2J\x1b[H");
+                    redraw_line(&mut host, &shell, &editor);
+                }
+                EditAction::Submit(line) => {
+                    host.write_stdout("\n");
+                    shell.record_history(&mut host, &line);
+                    let _ = shell.eval_line(&mut host, &line);
+                    redraw_line(&mut host, &shell, &editor);
+                }
+                EditAction::None => {}
+            }
+        }
+
+        let _ = node_loop.wait_or_poll(&host.client, key_wait, u64::MAX, || key_in.available() > 0);
+    }
+}
+
+#[panic_handler]
+fn panic(_info: &PanicInfo) -> ! {
+    sys_debug_log("yomi panic");
+    loop {
+        core::hint::spin_loop();
+    }
+}

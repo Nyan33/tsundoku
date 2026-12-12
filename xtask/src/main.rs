@@ -22,6 +22,7 @@ const CORE_NODES: &[&str] = &[
     "blk-virtio",
     "blk-ram",
     "bunko-fs",
+    "yomi",
     "kbd-ps2",
     "router-demo",
     "fb-console",
@@ -33,6 +34,7 @@ const TEST_NODES: &[&str] = &[
     "blk-virtio",
     "blk-ram",
     "bunko-fs",
+    "yomi",
     "kbd-ps2",
     "router-demo",
     "fb-console",
@@ -387,7 +389,7 @@ fn build_user_nodes<'a>(
         .arg("--target")
         .arg(TARGET_TRIPLE)
         .arg("-Z")
-        .arg("build-std=core,compiler_builtins")
+        .arg("build-std=core,alloc,compiler_builtins")
         .arg("-Z")
         .arg("build-std-features=compiler-builtins-mem");
 
