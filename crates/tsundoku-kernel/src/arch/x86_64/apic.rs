@@ -33,6 +33,7 @@ const IOAPIC_DEFAULT_PHYS: u64 = 0xFEC0_0000;
 
 static LAPIC_VIRT_BASE: AtomicU64 = AtomicU64::new(0);
 static IOAPIC_VIRT_BASE: AtomicU64 = AtomicU64::new(0);
+static CALIBRATED_TSC_MHZ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Copy, Clone, Debug)]
 pub struct ApicInfo {
@@ -67,6 +68,7 @@ pub fn init() -> Result<ApicInfo, &'static str> {
     write_reg(REG_SVR, SVR_ENABLE | u32::from(LAPIC_SPURIOUS_VECTOR));
 
     let (ticks_per_10ms, tsc_mhz) = calibrate_timer();
+    CALIBRATED_TSC_MHZ.store(tsc_mhz, Ordering::Release);
 
     // Configure periodic timer at 100 Hz (10 ms interval).
     write_reg(REG_TIMER_DIVIDE, TIMER_DIV_16);
@@ -101,6 +103,12 @@ pub fn ticks() -> u64 {
 #[inline]
 pub fn monotonic_ns() -> u64 {
     ticks().saturating_mul(10_000_000)
+}
+
+/// Returns calibrated CPU TSC frequency in MHz.
+#[inline]
+pub fn tsc_mhz() -> u64 {
+    CALIBRATED_TSC_MHZ.load(Ordering::Acquire)
 }
 
 /// Routes PS/2 Keyboard IRQ1 (GSI 1) through the IOAPIC to `IRQ1_VECTOR` on BSP LAPIC 0.

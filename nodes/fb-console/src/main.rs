@@ -27,6 +27,9 @@ const FG_COLOR: u32 = 0x00F2_ECE1;
 const CURSOR_COLOR: u32 = 0x0000_A59B;
 const UAM_MAGIC_TAG: u64 = 0x5453_554E_444F_4B55;
 
+/// Pre-filled background scanline for instant full-screen `clear()` and line erases.
+static BG_SCANLINE: [u32; 2048] = [BG_COLOR; 2048];
+
 /// Warm Japanese-ink inspired 16-color ANSI SGR palette.
 const ANSI_PALETTE: [u32; 16] = [
     0x0014_1E2B, // 0 black
@@ -154,13 +157,14 @@ impl FbConsole {
         if let Some(fb) = self.fb
             && fb.bpp == 32
         {
-            for y in 0..fb.height {
-                let row_ptr = (fb.vaddr as usize + (y as usize) * (fb.pitch as usize)) as *mut u32;
-                for x in 0..fb.width as usize {
-                    // SAFETY: Within mapped framebuffer row.
-                    unsafe {
-                        row_ptr.add(x).write_volatile(BG_COLOR);
-                    }
+            let copy_pixels = (fb.width as usize).min(BG_SCANLINE.len());
+            let pitch = fb.pitch as usize;
+            let base = fb.vaddr as usize;
+            for y in 0..fb.height as usize {
+                let row_ptr = (base + y * pitch) as *mut u32;
+                // SAFETY: `copy_pixels <= fb.width` and within mapped LFB row.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(BG_SCANLINE.as_ptr(), row_ptr, copy_pixels);
                 }
             }
         }
@@ -168,16 +172,56 @@ impl FbConsole {
         self.row = 0;
     }
 
+    fn fill_rect_bg(&self, x0: u32, y0: u32, width: u32, height: u32) {
+        let Some(fb) = self.fb else {
+            return;
+        };
+        if fb.bpp != 32 || x0 >= fb.width || y0 >= fb.height {
+            return;
+        }
+        let w = width.min(fb.width - x0) as usize;
+        let h = height.min(fb.height - y0) as usize;
+        let copy_pixels = w.min(BG_SCANLINE.len());
+        let pitch = fb.pitch as usize;
+        let base = fb.vaddr as usize;
+        for dy in 0..h {
+            let row_ptr = (base + (y0 as usize + dy) * pitch + (x0 as usize) * 4) as *mut u32;
+            // SAFETY: Clamped to framebuffer dimensions.
+            unsafe {
+                core::ptr::copy_nonoverlapping(BG_SCANLINE.as_ptr(), row_ptr, copy_pixels);
+            }
+        }
+    }
+
     fn draw_glyph(&self, col: u32, row: u32, ch: u8, fg: u32, bg: u32) {
-        let bitmap = font::glyph_8x8(ch);
+        let Some(fb) = self.fb else {
+            return;
+        };
+        if fb.bpp != 32 {
+            return;
+        }
         let px_x = MARGIN_X + col * CELL_W;
         let px_y = MARGIN_Y + row * CELL_H;
+        if px_x + CELL_W > fb.width || px_y + CELL_H > fb.height {
+            return;
+        }
+        let bitmap = font::glyph_8x8(ch);
+        let pitch = fb.pitch as usize;
+        let base = fb.vaddr as usize + (px_x as usize) * 4;
         for (gy, &bits) in bitmap.iter().enumerate() {
-            let y0 = px_y + (gy as u32) * 2;
-            for gx in 0..8u32 {
-                let color = if (bits & (0x80 >> gx)) != 0 { fg } else { bg };
-                self.put_pixel(px_x + gx, y0, color);
-                self.put_pixel(px_x + gx, y0 + 1, color);
+            let mut row_px = [bg; 8];
+            for (gx, slot) in row_px.iter_mut().enumerate() {
+                if (bits & (0x80 >> gx)) != 0 {
+                    *slot = fg;
+                }
+            }
+            let y0 = (px_y as usize) + gy * 2;
+            let dst0 = (base + y0 * pitch) as *mut u32;
+            let dst1 = (base + (y0 + 1) * pitch) as *mut u32;
+            // SAFETY: Bounds verified above against `fb.width` and `fb.height`.
+            unsafe {
+                core::ptr::copy_nonoverlapping(row_px.as_ptr(), dst0, 8);
+                core::ptr::copy_nonoverlapping(row_px.as_ptr(), dst1, 8);
             }
         }
     }
@@ -211,9 +255,12 @@ impl FbConsole {
                     core::ptr::copy(src as *const u8, dst as *mut u8, row_bytes);
                 }
             }
-            for col in 0..self.cols {
-                self.draw_glyph(col, self.rows - 1, b' ', FG_COLOR, BG_COLOR);
-            }
+            self.fill_rect_bg(
+                MARGIN_X,
+                MARGIN_Y + (self.rows - 1) * CELL_H,
+                self.cols * CELL_W,
+                CELL_H,
+            );
         }
         self.row = self.rows - 1;
     }
@@ -243,15 +290,15 @@ impl FbConsole {
     }
 
     fn erase_to_eol(&self) {
-        for c in self.col..self.cols {
-            self.draw_glyph(c, self.row, b' ', self.fg, BG_COLOR);
-        }
+        let px_x = MARGIN_X + self.col * CELL_W;
+        let px_y = MARGIN_Y + self.row * CELL_H;
+        let w = self.cols.saturating_sub(self.col) * CELL_W;
+        self.fill_rect_bg(px_x, px_y, w, CELL_H);
     }
 
     fn erase_entire_line(&self) {
-        for c in 0..self.cols {
-            self.draw_glyph(c, self.row, b' ', self.fg, BG_COLOR);
-        }
+        let px_y = MARGIN_Y + self.row * CELL_H;
+        self.fill_rect_bg(MARGIN_X, px_y, self.cols * CELL_W, CELL_H);
     }
 
     fn apply_sgr(&mut self) {
@@ -352,8 +399,7 @@ impl FbConsole {
         }
     }
 
-    fn write_bytes(&mut self, data: &[u8]) {
-        self.draw_cursor(false);
+    fn write_bytes_raw(&mut self, data: &[u8]) {
         for &b in data {
             match self.ansi_state {
                 AnsiState::Esc => {
@@ -428,7 +474,6 @@ impl FbConsole {
                 },
             }
         }
-        self.draw_cursor(true);
     }
 }
 
@@ -451,13 +496,17 @@ pub extern "C" fn _start(cp_ptr: *const ControlPage) -> ! {
     let node_loop = NodeLoop::new(64);
 
     loop {
-        while let Ok(slot) = text_in.try_pop() {
-            if let Some(chunk) = ConsoleTextChunk::from_msg_slot(&slot) {
-                if (chunk.flags & ConsoleTextChunk::FLAG_CLEAR) != 0 {
-                    console.clear();
+        if text_in.available() > 0 {
+            console.draw_cursor(false);
+            while let Ok(slot) = text_in.try_pop() {
+                if let Some(chunk) = ConsoleTextChunk::from_msg_slot(&slot) {
+                    if (chunk.flags & ConsoleTextChunk::FLAG_CLEAR) != 0 {
+                        console.clear();
+                    }
+                    console.write_bytes_raw(chunk.as_bytes());
                 }
-                console.write_bytes(chunk.as_bytes());
             }
+            console.draw_cursor(true);
         }
 
         // Zero-Copy 64 KiB banner receive + blit + ping-pong ownership return to `router-demo`.

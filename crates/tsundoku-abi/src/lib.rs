@@ -841,6 +841,7 @@ pub enum ControlOp {
     RewirePort = 6,
     QueryNodeStatus = 7,
     Shutdown = 8,
+    QuerySysInfo = 9,
 }
 
 impl ControlOp {
@@ -854,6 +855,7 @@ impl ControlOp {
             6 => Some(Self::RewirePort),
             7 => Some(Self::QueryNodeStatus),
             8 => Some(Self::Shutdown),
+            9 => Some(Self::QuerySysInfo),
             _ => None,
         }
     }
@@ -1209,6 +1211,7 @@ pub enum FsRpcOp {
     Rename = 8,
     Sync = 9,
     MountSubtree = 10,
+    StatFs = 11,
 }
 
 impl FsRpcOp {
@@ -1224,6 +1227,7 @@ impl FsRpcOp {
             8 => Some(Self::Rename),
             9 => Some(Self::Sync),
             10 => Some(Self::MountSubtree),
+            11 => Some(Self::StatFs),
             _ => None,
         }
     }
@@ -1680,6 +1684,17 @@ impl ShishoControlCmd {
             op: ControlOp::Shutdown as u16,
             flags: 0,
             arg_u32: 0,
+            arg0: 0,
+            arg1: 0,
+            name: [0; 24],
+        }
+    }
+
+    pub const fn query_sysinfo(kind: u32) -> Self {
+        Self {
+            op: ControlOp::QuerySysInfo as u16,
+            flags: 0,
+            arg_u32: kind,
             arg0: 0,
             arg1: 0,
             name: [0; 24],

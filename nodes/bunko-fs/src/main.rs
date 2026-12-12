@@ -527,6 +527,21 @@ pub extern "C" fn _start(cp_ptr: *const ControlPage) -> ! {
                         Ok(()) => reply_ok(req.req_id, 0, fs.superblock().generation, 0),
                         Err(e) => reply_err(req.req_id, e),
                     },
+                    Some(FsRpcOp::StatFs) => match fs.stat_fs() {
+                        Ok(st) => {
+                            let mut rep = reply_ok(
+                                req.req_id,
+                                st.total_blocks,
+                                st.used_blocks,
+                                st.generation,
+                            );
+                            rep.extra[0..4].copy_from_slice(&(st.inode_count as u32).to_le_bytes());
+                            rep.extra[4..8].copy_from_slice(&(st.used_inodes as u32).to_le_bytes());
+                            rep.extra[8..12].copy_from_slice(&st.block_size.to_le_bytes());
+                            rep
+                        }
+                        Err(e) => reply_err(req.req_id, e),
+                    },
                     _ => reply_err(req.req_id, BunkoError::InvalidPath),
                 };
 

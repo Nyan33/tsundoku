@@ -333,6 +333,18 @@ pub struct StatInfo {
     pub mtime_ns: u64,
 }
 
+/// Filesystem volume utilization metrics returned by [`BunkoFs::stat_fs`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct FsStats {
+    pub total_blocks: u64,
+    pub used_blocks: u64,
+    pub free_blocks: u64,
+    pub inode_count: u64,
+    pub used_inodes: u64,
+    pub generation: u64,
+    pub block_size: u32,
+}
+
 /// 64-bit BunkoFS v1 mounted filesystem instance.
 pub struct BunkoFs<D: BlockDevice> {
     dev: D,
@@ -448,6 +460,50 @@ impl<D: BlockDevice> BunkoFs<D> {
 
     pub fn superblock(&self) -> &Superblock {
         &self.sb
+    }
+
+    /// Scans the allocation bitmap and inode table to report live volume utilization.
+    pub fn stat_fs(&mut self) -> Result<FsStats, BunkoError> {
+        let mut used_blocks = 0u64;
+        let bits_per_block = (BLOCK_SIZE as u64) * 8;
+        for bm_blk in 0..self.sb.bitmap_blocks {
+            let bm_lba = self.sb.bitmap_lba + bm_blk;
+            self.dev.read_block(bm_lba, &mut self.scratch)?;
+            let base = bm_blk * bits_per_block;
+            let limit = self.sb.total_blocks.saturating_sub(base).min(bits_per_block) as usize;
+            let full_bytes = limit / 8;
+            for &b in &self.scratch[..full_bytes] {
+                used_blocks += u64::from(b.count_ones());
+            }
+            let rem_bits = limit % 8;
+            if rem_bits > 0 {
+                let mask = (1u8 << rem_bits) - 1;
+                used_blocks += u64::from((self.scratch[full_bytes] & mask).count_ones());
+            }
+        }
+
+        let mut used_inodes = 0u64;
+        for blk in 0..self.sb.inode_table_blocks {
+            self.dev
+                .read_block(self.sb.inode_table_lba + blk, &mut self.scratch)?;
+            for slot in 0..INODES_PER_BLOCK {
+                let off = slot * INODE_SIZE;
+                if read_u64(&self.scratch, off) != 0 {
+                    used_inodes += 1;
+                }
+            }
+        }
+
+        let free_blocks = self.sb.total_blocks.saturating_sub(used_blocks);
+        Ok(FsStats {
+            total_blocks: self.sb.total_blocks,
+            used_blocks,
+            free_blocks,
+            inode_count: self.sb.inode_count,
+            used_inodes,
+            generation: self.sb.generation,
+            block_size: self.sb.block_size,
+        })
     }
 
     pub fn into_device(self) -> D {

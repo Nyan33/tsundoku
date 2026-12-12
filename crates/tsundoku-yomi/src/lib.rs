@@ -17,10 +17,11 @@ use alloc::vec::Vec;
 
 /// Built-in commands used for `help` and `Tab` completion.
 pub const BUILTIN_COMMANDS: &[&str] = &[
-    "alias", "cat", "cd", "clear", "cp", "echo", "env", "export", "false", "graph", "grep",
-    "head", "help", "history", "ls", "mkdir", "mv", "nodes", "poweroff", "profile", "ps", "pwd",
-    "reboot", "rm", "run", "source", "stat", "swap", "sync", "tap", "test", "touch", "true",
-    "unset", "unwire", "wc", "wire",
+    "alias", "cat", "cd", "clear", "cp", "df", "echo", "env", "export", "false", "fetch", "free",
+    "graph", "grep", "head", "help", "history", "ls", "lsblk", "lspci", "mkdir", "mv", "neofetch",
+    "nodes", "poweroff", "profile", "ps", "pwd", "reboot", "rm", "run", "source", "stat", "swap",
+    "sync", "sysinfo", "tap", "test", "touch", "true", "uname", "unset", "unwire", "uptime", "wc",
+    "wire",
 ];
 
 /// Host environment abstraction implemented by Ring 3 `nodes/yomi` (over `BunkoFS` + `Shisho`
@@ -34,6 +35,10 @@ pub trait YomiHost {
     fn fs_unlink(&mut self, path: &str) -> Result<(), i32>;
     fn fs_rename(&mut self, old_path: &str, new_path: &str) -> Result<(), i32>;
     fn fs_sync(&mut self) -> Result<(), i32>;
+    /// Returns `(total_blocks, used_blocks, generation, inode_count, used_inodes, block_size)`.
+    fn fs_statfs(&mut self) -> Result<(u64, u64, u64, u32, u32, u32), i32> {
+        Err(-6)
+    }
     fn shisho_command(&mut self, cmd: &str) -> Result<String, i32>;
     fn write_stdout(&mut self, text: &str);
 }
@@ -789,8 +794,9 @@ impl YomiShell {
                 String::from(
                     "\x1b[1;36mYomi\x1b[0m (Tsundoku OS Graph Shell M6)\n\
                      Files (BunkoFS): ls [-l], cd, pwd, cat, echo, touch, mkdir, cp, mv, rm, stat, grep, wc, head, sync\n\
+                     System & HW:     sysinfo (neofetch), free, df, lsblk, lspci, uname, uptime, poweroff\n\
                      Shell:           env, export, unset, alias, history, source/run <file.yomi>, clear, test\n\
-                     Patchbay:        nodes, graph, wire <src:slot> -> <dst:slot>, tap <src> <dst>, swap <node> <bin>, poweroff\n\
+                     Patchbay:        nodes, graph, wire <src:slot> -> <dst:slot>, tap <src> <dst>, swap <node> [bin]\n\
                      Syntax:          FOO=bar, $FOO, $(cmd), '...', \"...\", |, >, >>, <, if/for/while\n",
                 ),
             ),
@@ -1093,8 +1099,41 @@ impl YomiShell {
                 Ok(()) => (0, "BunkoFS synced to disk.\n".into()),
                 Err(e) => (1, format!("sync: error ({e})\n")),
             },
+            "df" => match host.fs_statfs() {
+                Ok((total, used, sb_gen, inodes, used_inodes, bsz)) => {
+                    let avail = total.saturating_sub(used);
+                    let total_k = (total * u64::from(bsz)) / 1024;
+                    let used_k = (used * u64::from(bsz)) / 1024;
+                    let avail_k = (avail * u64::from(bsz)) / 1024;
+                    let pct = (used * 100).checked_div(total).unwrap_or(0);
+                    (
+                        0,
+                        format!(
+                            "Filesystem    Size(KiB)  Used(KiB)  Avail(KiB)  Use%  Inodes      Gen  Mounted on\n\
+                             bunko-v1      {:>9}  {:>9}  {:>10}  {:>3}%  {:>4}/{:<5}  {:>3}  /home/user (SubtreeCap)\n",
+                            total_k, used_k, avail_k, pct, used_inodes, inodes, sb_gen
+                        ),
+                    )
+                }
+                Err(e) => (1, format!("df: error ({e})\n")),
+            },
+            "lsblk" => match host.fs_statfs() {
+                Ok((total, _, _, _, _, bsz)) => {
+                    let size_mib = (total * u64::from(bsz)) / (1024 * 1024);
+                    (
+                        0,
+                        format!(
+                            "NAME      DRIVER       SIZE     BLOCKS(4K)  FS        MOUNTPOINT\n\
+                             vda       virtio-blk   {:>3} MiB  {:>10}  BunkoFS   /home/user\n",
+                            size_mib, total
+                        ),
+                    )
+                }
+                Err(e) => (1, format!("lsblk: error ({e})\n")),
+            },
             "nodes" | "graph" | "ps" | "wire" | "unwire" | "tap" | "swap" | "profile"
-            | "poweroff" | "reboot" => {
+            | "poweroff" | "reboot" | "free" | "lspci" | "uname" | "uptime" | "sysinfo"
+            | "neofetch" | "fetch" => {
                 let full_cmd = argv.join(" ");
                 match host.shisho_command(&full_cmd) {
                     Ok(resp) => (0, resp),

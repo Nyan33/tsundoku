@@ -455,6 +455,18 @@ pub fn is_node_dead(node_id: NodeId) -> bool {
     })
 }
 
+/// Returns the number of live (non-dead) Ring 3 user nodes currently in the scheduler.
+pub fn active_user_node_count() -> u64 {
+    hal::without_interrupts(|| {
+        let sched = SCHED.lock();
+        sched
+            .tasks
+            .iter()
+            .filter(|t| t.is_user && t.state != TaskState::Dead)
+            .count() as u64
+    })
+}
+
 /// Marks a blocked node as `Ready` so it will be scheduled.
 pub fn wake_node(node_id: NodeId) {
     hal::without_interrupts(|| {

@@ -468,6 +468,37 @@ fn execute_shisho_cmd(req_seq: u32, cmd: &ShishoControlCmd) -> ShishoControlRepl
                 crate::arch::current::debug_exit::QemuExitCode::Success,
             );
         }
+        ControlOp::QuerySysInfo => match cmd.arg_u32 {
+            0 => {
+                let st = pmm::stats().unwrap_or(pmm::PmmStats {
+                    total_frames: 0,
+                    free_frames: 0,
+                    kernel_frames: 0,
+                    reclaimable_frames: 0,
+                    reserved_frames: 0,
+                });
+                ok_reply(req_seq, st.total_frames as u64, st.free_frames as u64)
+            }
+            1 => ok_reply(
+                req_seq,
+                apic::monotonic_ns() / 1_000_000,
+                apic::tsc_mhz(),
+            ),
+            2 => ok_reply(
+                req_seq,
+                u64::from(TOTAL_PAGES_TRANSFERRED.load(Ordering::Relaxed)),
+                sched::active_user_node_count(),
+            ),
+            3 => {
+                let kframes = pmm::stats().map_or(0, |s| s.kernel_frames as u64);
+                let (w, h, bpp) = crate::primary_framebuffer()
+                    .map_or((0u64, 0u64, 0u64), |fb| {
+                        (u64::from(fb.width), u64::from(fb.height), u64::from(fb.bpp))
+                    });
+                ok_reply(req_seq, w | (h << 32), bpp | (kframes << 32))
+            }
+            _ => err_reply(req_seq, AbiError::InvalidArg),
+        },
     }
 }
 

@@ -269,6 +269,28 @@ impl YomiHost for RingYomiHost {
         self.fs_rpc(req).map(|_| ())
     }
 
+    fn fs_statfs(&mut self) -> Result<(u64, u64, u64, u32, u32, u32), i32> {
+        let req_id = self.alloc_req_id();
+        let req =
+            FsRpcRequest::new_path(req_id, FsRpcOp::StatFs, 0, 0, 0, "").map_err(|_| -1)?;
+        let rep = self.fs_rpc(req)?;
+        let mut b4 = [0u8; 4];
+        b4.copy_from_slice(&rep.extra[0..4]);
+        let inode_count = u32::from_le_bytes(b4);
+        b4.copy_from_slice(&rep.extra[4..8]);
+        let used_inodes = u32::from_le_bytes(b4);
+        b4.copy_from_slice(&rep.extra[8..12]);
+        let block_size = u32::from_le_bytes(b4);
+        Ok((
+            rep.inode_id,
+            rep.size,
+            rep.mode_flags,
+            inode_count,
+            used_inodes,
+            block_size,
+        ))
+    }
+
     fn shisho_command(&mut self, cmd: &str) -> Result<String, i32> {
         if self.shisho_out.is_none() {
             self.shisho_out = self.client.open_writer(4);
@@ -344,7 +366,8 @@ fn redraw_line(host: &mut RingYomiHost, shell: &YomiShell, editor: &LineEditor) 
     let prompt = shell.prompt();
     let text = editor.text();
     let tail_back = text.len().saturating_sub(editor.cursor);
-    let mut seq = format!("\r\x1b[2K{prompt}{text}");
+    // Overwrite in place first, then erase only trailing stale chars (`\x1b[K`) — zero flicker!
+    let mut seq = format!("\r{prompt}{text}\x1b[K");
     if tail_back > 0 {
         seq.push_str(&format!("\x1b[{tail_back}D"));
     }
@@ -401,19 +424,21 @@ pub extern "C" fn _start(cp_ptr: *const ControlPage) -> ! {
             let (st_n, out_n) = shell.eval_line_captured(&mut host, "nodes");
             let (st_w, out_w) = shell.eval_line_captured(&mut host, "wire yomi:6 -> fb-console:4");
             let (st_t, out_t) = shell.eval_line_captured(&mut host, "tap kbd-ps2 router-demo");
-            let dbg2 = format!(
-                "yomi pb n=({st_n},{}) w=({st_w},{}) t=({st_t},{})",
-                out_n.contains("bunko-fs"),
-                out_w.trim(),
-                out_t.trim()
-            );
-            sys_debug_log(&dbg2);
+            let (st_f, out_f) = shell.eval_line_captured(&mut host, "free");
+            let (st_d, out_d) = shell.eval_line_captured(&mut host, "df");
+            let (st_p, out_p) = shell.eval_line_captured(&mut host, "lspci");
             if st_n == 0
                 && out_n.contains("bunko-fs")
                 && st_w == 0
                 && out_w.contains("OK")
                 && st_t == 0
                 && out_t.contains("OK")
+                && st_f == 0
+                && out_f.contains("MiB")
+                && st_d == 0
+                && out_d.contains("bunko-v1")
+                && st_p == 0
+                && out_p.contains("VirtIO-Blk")
             {
                 sys_debug_log("M6_YOMI_PATCHBAY_OK");
             }
@@ -438,7 +463,7 @@ pub extern "C" fn _start(cp_ptr: *const ControlPage) -> ! {
          \x1b[1;36m============================================================\x1b[0m\n\
          \x1b[1;33m  Tsundoku OS 64-bit  |  Yomi Graph Shell (M6) + BunkoFS v1 \x1b[0m\n\
          \x1b[1;36m============================================================\x1b[0m\n\
-         Type \x1b[1;32mhelp\x1b[0m for commands, \x1b[1;32mls -l\x1b[0m for files, \x1b[1;32mnodes\x1b[0m for live graph, \x1b[1;32mTab\x1b[0m to complete.\n\n",
+         Try \x1b[1;32msysinfo\x1b[0m, \x1b[1;32mfree\x1b[0m, \x1b[1;32mdf\x1b[0m, \x1b[1;32mlsblk\x1b[0m, \x1b[1;32mlspci\x1b[0m, \x1b[1;32mnodes\x1b[0m, \x1b[1;32mls -l\x1b[0m, or \x1b[1;32mhelp\x1b[0m.\n\n",
     );
 
     let mut editor = LineEditor::new();
@@ -458,6 +483,9 @@ pub extern "C" fn _start(cp_ptr: *const ControlPage) -> ! {
 
             let ctrl = key.modifiers.contains(KeyModifiers::CTRL);
             let ext = key.modifiers.contains(KeyModifiers::EXTENDED);
+
+            let was_at_end = editor.cursor == editor.buf.len();
+            let mut fast_echo: Option<u8> = None;
 
             let action = if ext {
                 match key.scancode {
@@ -487,19 +515,41 @@ pub extern "C" fn _start(cp_ptr: *const ControlPage) -> ! {
                 }
             } else {
                 match key.codepoint {
-                    0x08 => editor.backspace(),
+                    0x08 => {
+                        let a = editor.backspace();
+                        if was_at_end && a == EditAction::Redraw {
+                            fast_echo = Some(0x08);
+                        }
+                        a
+                    }
                     0x09 => {
                         let cands = shell.completion_candidates(&mut host, editor.text());
                         editor.tab_complete(&cands)
                     }
                     0x0A => editor.submit(),
-                    0x20..=0x7E => editor.insert_char(key.codepoint as u8),
+                    0x20..=0x7E => {
+                        let ch = key.codepoint as u8;
+                        let a = editor.insert_char(ch);
+                        if was_at_end && a == EditAction::Redraw {
+                            fast_echo = Some(ch);
+                        }
+                        a
+                    }
                     _ => EditAction::None,
                 }
             };
 
             match action {
-                EditAction::Redraw => redraw_line(&mut host, &shell, &editor),
+                EditAction::Redraw => {
+                    if let Some(ch) = fast_echo {
+                        let buf = [ch];
+                        if let Ok(s) = core::str::from_utf8(&buf) {
+                            host.write_stdout(s);
+                        }
+                    } else {
+                        redraw_line(&mut host, &shell, &editor);
+                    }
+                }
                 EditAction::ClearScreen => {
                     host.write_stdout("\x1b[2J\x1b[H");
                     redraw_line(&mut host, &shell, &editor);

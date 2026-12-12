@@ -129,8 +129,48 @@ impl ControlClient {
             .is_ok_and(|v| v != 0)
     }
 
+    fn call_pair(
+        &mut self,
+        client: &ControlPageClient,
+        cmd: ShishoControlCmd,
+    ) -> Result<(u64, u64), AbiError> {
+        let seq = self.cmd_out.next_seq();
+        let slot = cmd.to_msg_slot(seq)?;
+        loop {
+            match self.cmd_out.try_push(slot) {
+                Ok(()) => break,
+                Err(AbiError::BufferFull) => {
+                    client.mark_notify(0);
+                    let _ = client.flush_notifications();
+                    core::hint::spin_loop();
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        client.mark_notify(0);
+        let _ = client.flush_notifications();
+
+        let wait_reply = WaitMask::bit(1).unwrap();
+        loop {
+            if let Ok(rslot) = self.reply_in.try_pop()
+                && let Some(reply) = ShishoControlReply::from_msg_slot(&rslot)
+            {
+                if reply.status == 0 {
+                    return Ok((reply.value0, reply.value1));
+                }
+                return Err(AbiError::InvalidArg);
+            }
+            let _ = client.sync(wait_reply, SyncFlags::WAIT_ANY, 20_000_000);
+        }
+    }
+
     fn shutdown(&mut self, client: &ControlPageClient) {
         let _ = self.call(client, ShishoControlCmd::shutdown());
+    }
+
+    fn query_sysinfo(&mut self, client: &ControlPageClient, kind: u32) -> (u64, u64) {
+        self.call_pair(client, ShishoControlCmd::query_sysinfo(kind))
+            .unwrap_or((0, 0))
     }
 }
 
@@ -751,6 +791,7 @@ impl LiveWire {
 struct GraphRegistry {
     nodes: [LiveNode; 24],
     wires: [LiveWire; 32],
+    pci_scan_port: Option<PortId>,
 }
 
 impl GraphRegistry {
@@ -758,6 +799,7 @@ impl GraphRegistry {
         Self {
             nodes: [LiveNode::EMPTY; 24],
             wires: [LiveWire::EMPTY; 32],
+            pci_scan_port: None,
         }
     }
 
@@ -827,14 +869,14 @@ impl GraphRegistry {
 }
 
 struct StrBuf {
-    buf: [u8; 1024],
+    buf: [u8; 2048],
     len: usize,
 }
 
 impl StrBuf {
     const fn new() -> Self {
         Self {
-            buf: [0; 1024],
+            buf: [0; 2048],
             len: 0,
         }
     }
@@ -864,8 +906,41 @@ impl StrBuf {
         }
     }
 
+    fn push_hex(&mut self, val: u64, digits: usize) {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        for shift in (0..digits).rev() {
+            let nib = ((val >> (shift * 4)) & 0xF) as usize;
+            let ch = [HEX[nib]];
+            if let Ok(s) = core::str::from_utf8(&ch) {
+                self.push_str(s);
+            }
+        }
+    }
+
     fn as_bytes(&self) -> &[u8] {
         &self.buf[..self.len]
+    }
+}
+
+fn pci_device_label(vendor: u16, device: u16, class: u8, subclass: u8) -> &'static str {
+    match (vendor, device) {
+        (0x8086, 0x29C0) => "Intel Q35 DRAM Host Bridge",
+        (0x8086, 0x2918) => "Intel ICH9 LPC Interface",
+        (0x8086, 0x2922) => "Intel ICH9 AHCI SATA",
+        (0x8086, 0x2930) => "Intel ICH9 SMBus",
+        (0x1234, 0x1111) => "QEMU Standard VGA (Bochs LFB)",
+        (0x1AF4, 0x1001) => "Red Hat VirtIO-Blk (Legacy PCI)",
+        (0x1AF4, 0x1042) => "Red Hat VirtIO-Blk (Modern PCI)",
+        (0x1AF4, 0x1000) | (0x1AF4, 0x1041) => "Red Hat VirtIO-Net",
+        (0x1AF4, 0x1050) => "Red Hat VirtIO-GPU",
+        _ => match (class, subclass) {
+            (0x01, _) => "Mass Storage Controller",
+            (0x02, _) => "Network Controller",
+            (0x03, _) => "Display Controller",
+            (0x06, _) => "PCI Bridge",
+            (0x0C, _) => "Serial Bus Controller",
+            _ => "PCI Device",
+        },
     }
 }
 
@@ -1092,6 +1167,165 @@ fn handle_shell_command(
             ctrl.shutdown(client);
             out.push_str("OK shutting down...\n");
         }
+        "uname" => {
+            let (wh, bpp_k) = ctrl.query_sysinfo(client, 3);
+            let w = wh & 0xFFFF_FFFF;
+            let h = wh >> 32;
+            let bpp = bpp_k & 0xFFFF_FFFF;
+            out.push_str("Tsundoku Hon 0.1.0 x86_64 Limine-UEFI (LFB ");
+            out.push_u64(w);
+            out.push_str("x");
+            out.push_u64(h);
+            out.push_str("x");
+            out.push_u64(bpp);
+            out.push_str(", Shiori ABI v1)\n");
+        }
+        "uptime" => {
+            let (up_ms, tsc_mhz) = ctrl.query_sysinfo(client, 1);
+            let (_, nodes) = ctrl.query_sysinfo(client, 2);
+            let secs = up_ms / 1000;
+            let mins = secs / 60;
+            let rem_s = secs % 60;
+            let tenths = (up_ms % 1000) / 100;
+            out.push_str("up ");
+            out.push_u64(mins);
+            out.push_str("m ");
+            out.push_u64(rem_s);
+            out.push_str(".");
+            out.push_u64(tenths);
+            out.push_str("s,  CPU ~");
+            out.push_u64(tsc_mhz);
+            out.push_str(" MHz,  ");
+            out.push_u64(nodes);
+            out.push_str(" active Ring 3 nodes\n");
+        }
+        "free" => {
+            let (total_f, free_f) = ctrl.query_sysinfo(client, 0);
+            let (zc_pages, nodes) = ctrl.query_sysinfo(client, 2);
+            let (_, bpp_k) = ctrl.query_sysinfo(client, 3);
+            let kernel_f = bpp_k >> 32;
+            let used_f = total_f.saturating_sub(free_f);
+            out.push_str("              total        used        free      kernel\n");
+            out.push_str("RAM (KiB):  ");
+            out.push_u64(total_f * 4);
+            out.push_str("      ");
+            out.push_u64(used_f * 4);
+            out.push_str("      ");
+            out.push_u64(free_f * 4);
+            out.push_str("      ");
+            out.push_u64(kernel_f * 4);
+            out.push_str("\nRAM (MiB):  ");
+            out.push_u64((total_f * 4) / 1024);
+            out.push_str(" MiB     ");
+            out.push_u64((used_f * 4) / 1024);
+            out.push_str(" MiB     ");
+            out.push_u64((free_f * 4) / 1024);
+            out.push_str(" MiB     ");
+            out.push_u64((kernel_f * 4) / 1024);
+            out.push_str(" MiB\nZero-Copy:  ");
+            out.push_u64(zc_pages);
+            out.push_str(" pages moved (0 kernel memcpy), ");
+            out.push_u64(nodes);
+            out.push_str(" Ring 3 nodes\n");
+        }
+        "lspci" => {
+            if graph.pci_scan_port.is_none()
+                && let Ok(p) = ctrl.create_port(client, schema::PCI_BUS_V1, None)
+                && ctrl
+                    .bind_port(client, p, client.node_id(), 13, PortDirection::Input)
+                    .is_ok()
+            {
+                graph.pci_scan_port = Some(p);
+            }
+            if let (Some(pci_port), Ok(pci_node)) = (
+                graph.pci_scan_port,
+                ctrl.spawn_node(client, "pci-bus", SpawnCapFlags::PCI_CONFIG),
+            ) {
+                let _ = ctrl.bind_port(client, pci_port, pci_node, 0, PortDirection::Output);
+                if let Some(mut pci_in) = client.open_reader(13) {
+                    out.push_str("BDF      ID         BAR0        IRQ  DEVICE\n");
+                    let pci_wait = WaitMask::bit(13).unwrap();
+                    for _ in 0..200 {
+                        let mut done = false;
+                        while let Ok(slot) = pci_in.try_pop() {
+                            if slot.flags.contains(MsgFlags::END_OF_STREAM) {
+                                done = true;
+                                break;
+                            }
+                            if let Some(d) = PciDeviceMeta::from_msg_slot(&slot) {
+                                out.push_hex(u64::from(d.bus), 2);
+                                out.push_str(":");
+                                out.push_hex(u64::from(d.dev), 2);
+                                out.push_str(".");
+                                out.push_u64(u64::from(d.func));
+                                out.push_str("  ");
+                                out.push_hex(u64::from(d.vendor_id), 4);
+                                out.push_str(":");
+                                out.push_hex(u64::from(d.device_id), 4);
+                                out.push_str("  0x");
+                                out.push_hex(d.bar0_addr, 8);
+                                out.push_str("  ");
+                                out.push_u64(u64::from(d.irq_line));
+                                out.push_str(if d.irq_line < 10 { "    " } else { "   " });
+                                out.push_str(pci_device_label(
+                                    d.vendor_id,
+                                    d.device_id,
+                                    d.class_code,
+                                    d.subclass,
+                                ));
+                                out.push_str("\n");
+                            }
+                        }
+                        if done {
+                            break;
+                        }
+                        let _ = client.sync(pci_wait, SyncFlags::WAIT_ANY, 20_000_000);
+                    }
+                }
+                let _ = ctrl.destroy_node(client, pci_node);
+            } else {
+                out.push_str("ERR failed to spawn pci-bus\n");
+            }
+        }
+        "sysinfo" | "neofetch" | "fetch" => {
+            let (total_f, free_f) = ctrl.query_sysinfo(client, 0);
+            let (up_ms, tsc_mhz) = ctrl.query_sysinfo(client, 1);
+            let (zc_pages, nodes) = ctrl.query_sysinfo(client, 2);
+            let (wh, bpp_k) = ctrl.query_sysinfo(client, 3);
+            let w = wh & 0xFFFF_FFFF;
+            let h = wh >> 32;
+            let bpp = bpp_k & 0xFFFF_FFFF;
+            let used_mib = ((total_f.saturating_sub(free_f)) * 4) / 1024;
+            let total_mib = (total_f * 4) / 1024;
+
+            out.push_str("\x1b[1;36m  _______                    __      __        \x1b[0m  \x1b[1;33mOS:\x1b[0m      Tsundoku OS 64-bit (M6)\n");
+            out.push_str("\x1b[1;36m /_  __(_)_ ____  ___  ___  / /____ / /____ __ \x1b[0m  \x1b[1;33mKernel:\x1b[0m  Hon (Ring 0 Graph Microkernel)\n");
+            out.push_str("\x1b[1;36m  / / (_-< / / / / _ \\/ _ \\/  '_/ // /  '_// / \x1b[0m  \x1b[1;33mShell:\x1b[0m   Yomi + Shisho Patchbay\n");
+            out.push_str("\x1b[1;36m /_/ /___/\\_,_/_//_/_/_//_/_/\\_\\\\_,_/_/\\_\\\\_,_/\x1b[0m  \x1b[1;33mCPU:\x1b[0m     x86_64 (~");
+            out.push_u64(tsc_mhz);
+            out.push_str(" MHz TSC)\n");
+            out.push_str("                                                 \x1b[1;33mMemory:\x1b[0m  ");
+            out.push_u64(used_mib);
+            out.push_str(" MiB / ");
+            out.push_u64(total_mib);
+            out.push_str(" MiB\n");
+            out.push_str("                                                 \x1b[1;33mDisplay:\x1b[0m ");
+            out.push_u64(w);
+            out.push_str("x");
+            out.push_u64(h);
+            out.push_str(" @ ");
+            out.push_u64(bpp);
+            out.push_str("bpp (Limine LFB)\n");
+            out.push_str("                                                 \x1b[1;33mStorage:\x1b[0m BunkoFS v1 over VirtIO-Blk PCI\n");
+            out.push_str("                                                 \x1b[1;33mGraph:\x1b[0m   ");
+            out.push_u64(nodes);
+            out.push_str(" active nodes, ");
+            out.push_u64(zc_pages);
+            out.push_str(" Zero-Copy pages\n");
+            out.push_str("                                                 \x1b[1;33mUptime:\x1b[0m  ");
+            out.push_u64(up_ms / 1000);
+            out.push_str("s\n");
+        }
         _ => {
             out.push_str("shisho: unsupported command\n");
         }
@@ -1172,7 +1406,7 @@ fn run_m6_yomi_selftest(
     let mut sh_out = client.open_writer(12).expect("open sh_out slot 12");
     let sh_wait = WaitMask::bit(11).unwrap();
 
-    // Service the 3 Patchbay commands sent by `yomi` (`nodes`, `wire`, `tap`).
+    // Service the 5 Shisho commands sent by `yomi` (`nodes`, `wire`, `tap`, `free`, `lspci`).
     let mut handled = 0usize;
     let mut cmd_buf = [0u8; 256];
     let mut cmd_len = 0usize;
@@ -1189,7 +1423,7 @@ fn run_m6_yomi_selftest(
                 handled += 1;
             }
         }
-        if handled >= 3 {
+        if handled >= 5 {
             break;
         }
         let _ = client.sync(sh_wait, SyncFlags::WAIT_ANY, 20_000_000);
